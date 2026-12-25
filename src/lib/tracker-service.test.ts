@@ -1,0 +1,690 @@
+import { describe, expect, it } from "vitest";
+
+import { MemoryTrackerStore } from "@/lib/testing/memory-store";
+import { PriceTrackerService } from "@/lib/tracker-service";
+
+function bunningsHtml(price: number, itemNumber = "0375784"): string {
+  return `
+    <html>
+      <head>
+        <meta property="og:image" content="https://cdn.example.com/drill.png" />
+        <script type="application/ld+json">
+          {
+            "@context": "https://schema.org",
+            "@type": "Product",
+            "name": "DeWalt DCD796 Drill",
+            "sku": "DCD796",
+            "offers": {
+              "@type": "Offer",
+              "price": "${price}",
+              "priceCurrency": "AUD"
+            }
+          }
+        </script>
+      </head>
+      <body>
+        <h1>DeWalt DCD796 Drill</h1>
+        <span data-locator="product-price">$${price}</span>
+        <span data-locator="product-sku">I/N: ${itemNumber}</span>
+      </body>
+    </html>
+  `;
+}
+
+function bunningsHtmlWithoutSku({
+  price,
+  relatedItemNumber,
+  title,
+}: {
+  price: number;
+  relatedItemNumber: string;
+  title: string;
+}): string {
+  return `
+    <html>
+      <head>
+        <meta property="og:image" content="https://cdn.example.com/bbq.png" />
+      </head>
+      <body>
+        <h1>${title}</h1>
+        <span data-locator="product-price">$${price}</span>
+        <aside>Related item I/N: ${relatedItemNumber}</aside>
+      </body>
+    </html>
+  `;
+}
+
+describe("PriceTrackerService", () => {
+  it("adds URL-backed products into local storage", async () => {
+    const store = new MemoryTrackerStore();
+    const fetchedUrls: string[] = [];
+    const service = new PriceTrackerService(store, async (url) => {
+      fetchedUrls.push(url);
+      return bunningsHtml(299);
+    });
+
+    const product = await service.addProductByUrl({
+      url: "https://www.bunnings.com.au/dewalt-dcd796_p123?utm_source=test#details",
+      targetPrice: 250,
+    });
+    const dashboard = await service.listDashboardProducts();
+
+    expect(product.url).toBe("https://www.bunnings.com.au/dewalt-dcd796_p123");
+    expect(fetchedUrls[0]).toBe("https://www.bunnings.com.au/dewalt-dcd796_p123");
+    expect(product.currentPrice).toBe(299);
+    expect(product.sku).toBe("0375784");
+    expect(product.checkCadence).toBe("watched");
+    expect(dashboard).toHaveLength(1);
+    expect(dashboard[0].history).toHaveLength(1);
+    await expect(service.getDashboardProduct(product.id)).resolves.toMatchObject({
+      id: product.id,
+      lowestPrice: 299,
+      notificationCount: 0,
+    });
+  });
+
+  it("stores best-effort competitor offers when adding Bunnings products", async () => {
+    const store = new MemoryTrackerStore();
+    const checkedAt = new Date("2026-04-30T00:00:00.000Z");
+    const service = new PriceTrackerService(
+      store,
+      async (url) => {
+        if (url.includes("totaltools")) {
+          return `<article><a href="/dewalt-dcd796-drill">DeWalt DCD796 Drill</a><strong>$289</strong></article>`;
+        }
+
+        if (url.includes("toolkitdepot")) {
+          throw new Error("competitor unavailable");
+        }
+
+        if (url.includes("sydneytools")) {
+          return `<main>No matching products</main>`;
+        }
+
+        return bunningsHtml(299);
+      },
+      () => checkedAt,
+    );
+
+    const product = await service.addProductByUrl({
+      url: "https://www.bunnings.com.au/dewalt-dcd796_p123",
+    });
+    const dashboard = await service.getDashboardProduct(product.id);
+
+    expect(product.competitorCheckedAt).toBe("2026-04-30T00:00:00.000Z");
+    expect(product.competitorOffers).toMatchObject([
+      {
+        retailerId: "total-tools",
+        status: "found",
+        price: 289,
+        url: "https://www.totaltools.com.au/dewalt-dcd796-drill",
+      },
+      {
+        retailerId: "tool-kit-depot",
+        status: "error",
+      },
+      {
+        retailerId: "sydney-tools",
+        status: "not-found",
+      },
+    ]);
+    expect(dashboard?.competitorOffers).toHaveLength(3);
+  });
+
+  it("rejects unsupported and internal URLs before fetch", async () => {
+    const store = new MemoryTrackerStore();
+    let fetchCalls = 0;
+    const service = new PriceTrackerService(store, async () => {
+      fetchCalls += 1;
+      return bunningsHtml(299);
+    });
+
+    await expect(
+      service.addProductByUrl({ url: "https://example.com/not-a-retailer" }),
+    ).rejects.toThrow(/Unsupported site/);
+    await expect(
+      service.addProductByUrl({ url: "http://127.0.0.1:3000/dewalt-dcd796_p123" }),
+    ).rejects.toThrow(/Internal product URLs/);
+    await expect(
+      service.addProductByUrl({ url: "https://www.bunnings.com.au/search?q=drill" }),
+    ).rejects.toThrow(/direct Bunnings/);
+    await expect(
+      service.addProductByUrl({ url: "https://internal.bunnings.com.au/dewalt_p123" }),
+    ).rejects.toThrow(/Unsupported site/);
+
+    expect(fetchCalls).toBe(0);
+  });
+
+  it("filters dashboard products by site and identifier query", async () => {
+    const store = new MemoryTrackerStore();
+    const service = new PriceTrackerService(store, async () => bunningsHtml(299));
+
+    await service.addProductByUrl({
+      url: "https://www.bunnings.com.au/dewalt-dcd796_p123",
+    });
+
+    await expect(
+      service.listDashboardProducts({ site: "bunnings", query: "I/N 0375784" }),
+    ).resolves.toHaveLength(1);
+    await expect(
+      service.listDashboardProducts({ site: "jb-hi-fi", query: "0375784" }),
+    ).resolves.toHaveLength(0);
+  });
+
+  it("adds products by site identifier after resolving the product URL", async () => {
+    const store = new MemoryTrackerStore();
+    const service = new PriceTrackerService(store, async (url) => {
+      if (url.startsWith("https://www.bunnings.com.au/search")) {
+        return `<a href="/dewalt-dcd796_p0375784">DeWalt DCD796 I/N: 0375784</a>`;
+      }
+
+      return bunningsHtml(299);
+    });
+
+    const product = await service.addProductByIdentifier({
+      site: "bunnings",
+      identifier: "0375784",
+    });
+
+    expect(product.url).toBe("https://www.bunnings.com.au/dewalt-dcd796_p0375784");
+    expect(product.sku).toBe("0375784");
+  });
+
+  it("sorts dashboard products by price", async () => {
+    const store = new MemoryTrackerStore();
+    const service = new PriceTrackerService(store, async (url) => {
+      return url.includes("high-price")
+        ? bunningsHtml(299, "0375784")
+        : bunningsHtml(99, "0375785");
+    });
+
+    await service.addProductByUrl({
+      url: "https://www.bunnings.com.au/high-price_p0375784",
+    });
+    await service.addProductByUrl({
+      url: "https://www.bunnings.com.au/low-price_p0375784",
+    });
+
+    const dashboard = await service.listDashboardProducts({ sort: "price-asc" });
+
+    expect(dashboard.map((product) => product.currentPrice)).toEqual([99, 299]);
+  });
+
+  it("updates an existing product when the same retailer identifier appears on a new URL", async () => {
+    const store = new MemoryTrackerStore();
+    let price = 299;
+    const service = new PriceTrackerService(store, async () => bunningsHtml(price, "0375784"));
+
+    const first = await service.addProductByUrl({
+      url: "https://www.bunnings.com.au/old-slug_p0375784",
+    });
+    price = 279;
+    const second = await service.addProductByUrl({
+      url: "https://www.bunnings.com.au/new-slug_p0375784",
+    });
+    const data = await store.read();
+
+    expect(second.id).toBe(first.id);
+    expect(data.products).toHaveLength(1);
+    expect(data.products[0]).toMatchObject({
+      id: first.id,
+      currentPrice: 279,
+      url: "https://www.bunnings.com.au/new-slug_p0375784",
+    });
+    expect(data.priceHistory).toHaveLength(2);
+    expect(data.priceHistory.map((entry) => entry.productId)).toEqual([first.id, first.id]);
+  });
+
+  it("does not overwrite an unrelated Bunnings product when a page contains another product's I/N", async () => {
+    const store = new MemoryTrackerStore();
+    const service = new PriceTrackerService(store, async (url) => {
+      if (url.includes("jumbuck")) {
+        return bunningsHtmlWithoutSku({
+          title: "Jumbuck 4 Burner Delta Flat BBQ",
+          price: 195,
+          relatedItemNumber: "0106531",
+        });
+      }
+
+      return bunningsHtml(640, "0106531");
+    });
+
+    const dewalt = await service.addProductByUrl({
+      url: "https://www.bunnings.com.au/dewalt-combo-kit_p0106531",
+    });
+    const jumbuck = await service.addProductByUrl({
+      url: "https://www.bunnings.com.au/jumbuck-4-burner-delta-flat-bbq_p0666666",
+    });
+    const data = await store.read();
+
+    expect(jumbuck.id).not.toBe(dewalt.id);
+    expect(data.products).toHaveLength(2);
+    expect(data.products.find((product) => product.id === dewalt.id)).toMatchObject({
+      title: "DeWalt DCD796 Drill",
+      sku: "0106531",
+      currentPrice: 640,
+    });
+    expect(data.products.find((product) => product.id === jumbuck.id)).toMatchObject({
+      title: "Jumbuck 4 Burner Delta Flat BBQ",
+      sku: undefined,
+      currentPrice: 195,
+    });
+    expect(data.priceHistory.filter((entry) => entry.productId === dewalt.id)).toHaveLength(1);
+    expect(data.priceHistory.filter((entry) => entry.productId === jumbuck.id)).toHaveLength(1);
+  });
+
+  it("records price drops and target notifications on refresh", async () => {
+    const store = new MemoryTrackerStore();
+    let price = 299;
+    const service = new PriceTrackerService(store, async () => bunningsHtml(price));
+
+    const product = await service.addProductByUrl({
+      url: "https://www.bunnings.com.au/dewalt-dcd796_p123",
+      targetPrice: 250,
+    });
+
+    price = 239;
+    const refreshed = await service.refreshProduct(product.id);
+    const data = await store.read();
+
+    expect(refreshed.currentPrice).toBe(239);
+    expect(data.priceHistory).toHaveLength(2);
+    expect(data.notifications.map((entry) => entry.type)).toEqual([
+      "price-drop",
+      "target-reached",
+    ]);
+  });
+
+  it("updates target prices and creates target-reached notifications", async () => {
+    const store = new MemoryTrackerStore();
+    const service = new PriceTrackerService(store, async () => bunningsHtml(299));
+
+    const product = await service.addProductByUrl({
+      url: "https://www.bunnings.com.au/dewalt-dcd796_p123",
+    });
+    const updated = await service.updateTargetPrice(product.id, 350);
+    const notifications = await service.listNotifications();
+
+    expect(updated.targetPrice).toBe(350);
+    expect(updated.checkCadence).toBe("watched");
+    expect(notifications).toMatchObject([
+      {
+        productId: product.id,
+        productTitle: "DeWalt DCD796 Drill",
+        type: "target-reached",
+        targetPrice: 350,
+      },
+    ]);
+
+    const removed = await service.updateTargetPrice(product.id, undefined);
+    expect(removed.targetPrice).toBeUndefined();
+    expect(removed.checkCadence).toBe("new");
+  });
+
+  it("marks notifications as read", async () => {
+    const store = new MemoryTrackerStore();
+    const service = new PriceTrackerService(store, async () => bunningsHtml(299));
+
+    const product = await service.addProductByUrl({
+      url: "https://www.bunnings.com.au/dewalt-dcd796_p123",
+      targetPrice: 350,
+    });
+    const [notification] = await service.listNotifications();
+
+    await service.markNotificationRead(notification.id);
+    const [readNotification] = await service.listNotifications();
+
+    expect(readNotification.productId).toBe(product.id);
+    expect(readNotification.readAt).toBeDefined();
+  });
+
+  it("refreshes competitor offers when refreshing product prices", async () => {
+    const store = new MemoryTrackerStore();
+    let productPrice = 299;
+    let competitorPrice = 289;
+    const service = new PriceTrackerService(store, async (url) => {
+      if (url.includes("totaltools")) {
+        return `<article><a href="/dewalt-dcd796-drill">DeWalt DCD796 Drill</a><strong>$${competitorPrice}</strong></article>`;
+      }
+
+      if (url.includes("toolkitdepot") || url.includes("sydneytools") || url.includes("bing.com")) {
+        return `<main>No matching products</main>`;
+      }
+
+      return bunningsHtml(productPrice);
+    });
+
+    const product = await service.addProductByUrl({
+      url: "https://www.bunnings.com.au/dewalt-dcd796_p123",
+    });
+
+    competitorPrice = 249;
+    productPrice = 279;
+    const refreshed = await service.refreshProduct(product.id);
+
+    expect(refreshed.currentPrice).toBe(279);
+    expect(refreshed.competitorOffers?.find((offer) => offer.retailerId === "total-tools"))
+      .toMatchObject({
+        price: 249,
+        status: "found",
+      });
+  });
+
+  it("does not block adding products when competitor lookup times out", async () => {
+    const store = new MemoryTrackerStore();
+    const service = new PriceTrackerService(
+      store,
+      async (url) => {
+        if (url.includes("totaltools")) {
+          return new Promise<string>(() => undefined);
+        }
+
+        if (url.includes("toolkitdepot") || url.includes("sydneytools") || url.includes("bing.com")) {
+          return `<main>No matching products</main>`;
+        }
+
+        return bunningsHtml(299);
+      },
+      () => new Date("2026-04-30T00:00:00.000Z"),
+      5,
+    );
+
+    const startedAt = Date.now();
+    const product = await service.addProductByUrl({
+      url: "https://www.bunnings.com.au/dewalt-dcd796_p123",
+    });
+
+    expect(Date.now() - startedAt).toBeLessThan(500);
+    expect(product.currentPrice).toBe(299);
+    expect(product.competitorOffers).toBeUndefined();
+  });
+
+  it("does not block refreshing product prices when competitor lookup times out", async () => {
+    const store = new MemoryTrackerStore();
+    let productPrice = 299;
+    const service = new PriceTrackerService(
+      store,
+      async (url) => {
+        if (url.includes("totaltools")) {
+          return new Promise<string>(() => undefined);
+        }
+
+        if (url.includes("toolkitdepot") || url.includes("sydneytools") || url.includes("bing.com")) {
+          return `<main>No matching products</main>`;
+        }
+
+        return bunningsHtml(productPrice);
+      },
+      () => new Date("2026-04-30T00:00:00.000Z"),
+      5,
+    );
+
+    const product = await service.addProductByUrl({
+      url: "https://www.bunnings.com.au/dewalt-dcd796_p123",
+    });
+    productPrice = 279;
+
+    const startedAt = Date.now();
+    const refreshed = await service.refreshProduct(product.id);
+
+    expect(Date.now() - startedAt).toBeLessThan(500);
+    expect(refreshed.currentPrice).toBe(279);
+  });
+
+  it("isolates scheduled refresh failures and still refreshes later due products", async () => {
+    const store = new MemoryTrackerStore();
+    const now = new Date("2026-04-29T00:00:00.000Z");
+    let refreshing = false;
+    const service = new PriceTrackerService(
+      store,
+      async (url) => {
+        if (url.includes("bad") && refreshing) {
+          throw new Error("source failed");
+        }
+
+        if (url.includes("bad")) {
+          return bunningsHtml(200, "0375786");
+        }
+
+        return bunningsHtml(refreshing ? 90 : 100, "0375787");
+      },
+      () => now,
+    );
+
+    const bad = await service.addProductByUrl({
+      url: "https://www.bunnings.com.au/bad-product_p0375786",
+    });
+    const good = await service.addProductByUrl({
+      url: "https://www.bunnings.com.au/good-product_p0375787",
+    });
+    await store.update((data) => {
+      for (const product of data.products) {
+        product.nextCheckAt = "2026-04-28T00:00:00.000Z";
+      }
+    });
+
+    refreshing = true;
+    const result = await service.refreshDueProducts();
+    const data = await store.read();
+
+    expect(result.checked).toBe(2);
+    expect(result.failed).toMatchObject([
+      {
+        productId: bad.id,
+        title: bad.title,
+        error: "source failed",
+        nextCheckAt: "2026-04-29T01:00:00.000Z",
+      },
+    ]);
+    expect(result.succeeded).toHaveLength(1);
+    expect(result.succeeded[0].id).toBe(good.id);
+    expect(data.products.find((product) => product.id === good.id)?.currentPrice).toBe(90);
+    expect(data.products.find((product) => product.id === bad.id)?.nextCheckAt).toBe(
+      "2026-04-29T01:00:00.000Z",
+    );
+  });
+
+  it("treats invalid nextCheckAt values as due during scheduled refreshes", async () => {
+    const store = new MemoryTrackerStore();
+    const now = new Date("2026-04-29T00:00:00.000Z");
+    let refreshing = false;
+    const service = new PriceTrackerService(
+      store,
+      async (url) => {
+        if (url.includes("bad") && refreshing) {
+          throw new Error("source failed");
+        }
+
+        if (url.includes("bad")) {
+          return bunningsHtml(200, "0375786");
+        }
+
+        return bunningsHtml(refreshing ? 90 : 100, "0375787");
+      },
+      () => now,
+    );
+
+    const bad = await service.addProductByUrl({
+      url: "https://www.bunnings.com.au/bad-product_p0375786",
+    });
+    const good = await service.addProductByUrl({
+      url: "https://www.bunnings.com.au/good-product_p0375787",
+    });
+    await store.update((data) => {
+      for (const product of data.products) {
+        product.nextCheckAt = "not-a-date";
+      }
+    });
+
+    refreshing = true;
+    const result = await service.refreshDueProducts();
+    const data = await store.read();
+
+    expect(result.checked).toBe(2);
+    expect(result.succeeded.map((product) => product.id)).toEqual([good.id]);
+    expect(result.failed).toMatchObject([
+      {
+        productId: bad.id,
+        nextCheckAt: "2026-04-29T01:00:00.000Z",
+      },
+    ]);
+    expect(data.products.find((product) => product.id === good.id)?.currentPrice).toBe(90);
+    expect(data.products.find((product) => product.id === bad.id)?.nextCheckAt).toBe(
+      "2026-04-29T01:00:00.000Z",
+    );
+  });
+
+  describe("concurrent refreshes of the same product", () => {
+    const productUrl = "https://www.bunnings.com.au/dewalt-dcd796_p123";
+    const isProductPage = (url: string) => url.startsWith("https://www.bunnings.com.au/");
+    const noCompetitorMatch = "<main>No matching products</main>";
+
+    it("shares one fetch and one saved check across simultaneous requests", async () => {
+      const store = new MemoryTrackerStore();
+      let productFetches = 0;
+      let price = 299;
+      const service = new PriceTrackerService(store, async (url) => {
+        if (!isProductPage(url)) {
+          return noCompetitorMatch;
+        }
+
+        productFetches += 1;
+        return bunningsHtml(price);
+      });
+      const product = await service.addProductByUrl({ url: productUrl });
+      productFetches = 0;
+      price = 279;
+
+      const tabs = await Promise.all([
+        service.refreshProduct(product.id),
+        service.refreshProduct(product.id),
+        service.refreshProduct(product.id),
+      ]);
+      const data = await store.read();
+
+      expect(productFetches).toBe(1);
+      expect(tabs.map((entry) => entry.currentPrice)).toEqual([279, 279, 279]);
+      expect(data.priceHistory.filter((entry) => entry.productId === product.id)).toHaveLength(2);
+      expect(data.notifications.filter((entry) => entry.type === "price-drop")).toHaveLength(1);
+    });
+
+    it("makes only one product fetch when every request uses the same store", async () => {
+      const store = new MemoryTrackerStore();
+      let productFetches = 0;
+      const fetchHtml = async (url: string) => {
+        if (!isProductPage(url)) {
+          return noCompetitorMatch;
+        }
+
+        productFetches += 1;
+        return bunningsHtml(299);
+      };
+      const product = await new PriceTrackerService(store, fetchHtml).addProductByUrl({
+        url: productUrl,
+      });
+      productFetches = 0;
+
+      await Promise.all(
+        Array.from({ length: 4 }, () =>
+          new PriceTrackerService(store, fetchHtml).refreshProduct(product.id),
+        ),
+      );
+      const saved = (await store.read()).products.find((entry) => entry.id === product.id);
+
+      expect(productFetches).toBe(1);
+      // Four clicks are one observation, so they must not fast-track the stable cadence.
+      expect(saved?.consecutiveStableChecks).toBe(1);
+    });
+
+    it("keeps a check saved by another process during the fetch instead of overwriting it", async () => {
+      const store = new MemoryTrackerStore();
+      let clock = new Date("2026-04-29T00:00:00.000Z");
+      let refreshing = false;
+      const service = new PriceTrackerService(
+        store,
+        async (url) => {
+          if (!isProductPage(url)) {
+            return noCompetitorMatch;
+          }
+
+          if (refreshing) {
+            // While this fetch is in flight, another process saves a newer check.
+            await store.update((data) => {
+              const other = data.products[0];
+              other.currentPrice = 249;
+              other.lastCheckedAt = "2026-04-29T06:00:05.000Z";
+            });
+            clock = new Date("2026-04-29T06:00:03.000Z");
+            return bunningsHtml(299);
+          }
+
+          return bunningsHtml(299);
+        },
+        () => clock,
+      );
+      const product = await service.addProductByUrl({ url: productUrl });
+      const historyBefore = (await store.read()).priceHistory.length;
+
+      clock = new Date("2026-04-29T06:00:00.000Z");
+      refreshing = true;
+      const refreshed = await service.refreshProduct(product.id);
+      const data = await store.read();
+
+      expect(refreshed.currentPrice).toBe(249);
+      expect(refreshed.lastCheckedAt).toBe("2026-04-29T06:00:05.000Z");
+      expect(data.products[0].currentPrice).toBe(249);
+      expect(data.priceHistory).toHaveLength(historyBefore);
+    });
+
+    it("still applies a refresh that starts after the previous check was saved", async () => {
+      const store = new MemoryTrackerStore();
+      let clock = new Date("2026-04-29T00:00:00.000Z");
+      let price = 299;
+      const service = new PriceTrackerService(
+        store,
+        async (url) => (isProductPage(url) ? bunningsHtml(price) : noCompetitorMatch),
+        () => clock,
+      );
+      const product = await service.addProductByUrl({ url: productUrl });
+
+      clock = new Date("2026-04-29T00:00:01.000Z");
+      price = 279;
+      await service.refreshProduct(product.id);
+      clock = new Date("2026-04-29T00:00:02.000Z");
+      price = 269;
+      const refreshed = await service.refreshProduct(product.id);
+
+      expect(refreshed.currentPrice).toBe(269);
+      expect((await store.read()).priceHistory).toHaveLength(3);
+    });
+
+    it("lets a new refresh run after a shared one fails", async () => {
+      const store = new MemoryTrackerStore();
+      let failing = false;
+      const service = new PriceTrackerService(store, async (url) => {
+        if (!isProductPage(url)) {
+          return noCompetitorMatch;
+        }
+
+        if (failing) {
+          throw new Error("source failed");
+        }
+
+        return bunningsHtml(279);
+      });
+      const product = await service.addProductByUrl({ url: productUrl });
+
+      failing = true;
+      const results = await Promise.allSettled([
+        service.refreshProduct(product.id),
+        service.refreshProduct(product.id),
+      ]);
+      expect(results.map((result) => result.status)).toEqual(["rejected", "rejected"]);
+
+      failing = false;
+      await expect(service.refreshProduct(product.id)).resolves.toMatchObject({
+        currentPrice: 279,
+      });
+    });
+  });
+});

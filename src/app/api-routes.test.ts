@@ -1,0 +1,195 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import type { Product } from "@/lib/domain";
+
+const service = {
+  addProductByIdentifier: vi.fn(),
+  addProductByUrl: vi.fn(),
+  listDashboardProducts: vi.fn(),
+  refreshDueProducts: vi.fn(),
+  refreshProduct: vi.fn(),
+};
+
+vi.mock("@/lib/runtime", () => ({
+  getTrackerService: () => service,
+}));
+
+describe("API routes", () => {
+  const originalToken = process.env.TRACKER_API_TOKEN;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    delete process.env.TRACKER_API_TOKEN;
+  });
+
+  afterEach(() => {
+    if (originalToken === undefined) {
+      delete process.env.TRACKER_API_TOKEN;
+    } else {
+      process.env.TRACKER_API_TOKEN = originalToken;
+    }
+  });
+
+  it("GET /api/products returns filtered dashboard products", async () => {
+    const { GET } = await import("@/app/api/products/route");
+    service.listDashboardProducts.mockResolvedValueOnce([createProduct("product-1")]);
+
+    const response = await GET(
+      new Request("http://localhost/api/products?site=jb-hi-fi&q=tv&sort=price-asc"),
+    );
+
+    await expect(response.json()).resolves.toEqual({
+      products: [createProduct("product-1")],
+    });
+    expect(service.listDashboardProducts).toHaveBeenCalledWith({
+      site: "jb-hi-fi",
+      query: "tv",
+      sort: "price-asc",
+    });
+  });
+
+  it("POST /api/products adds by URL when local API token is not configured", async () => {
+    const { POST } = await import("@/app/api/products/route");
+    service.addProductByUrl.mockResolvedValueOnce(createProduct("product-1"));
+
+    const response = await POST(
+      new Request("http://localhost/api/products", {
+        body: JSON.stringify({
+          url: "https://www.jbhifi.com.au/products/test",
+        }),
+        method: "POST",
+      }),
+    );
+
+    expect(response.status).toBe(201);
+    await expect(response.json()).resolves.toEqual({
+      product: createProduct("product-1"),
+    });
+    expect(service.addProductByUrl).toHaveBeenCalledWith({
+      targetPrice: undefined,
+      url: "https://www.jbhifi.com.au/products/test",
+    });
+  });
+
+  it("POST /api/products adds by retailer identifier", async () => {
+    const { POST } = await import("@/app/api/products/route");
+    service.addProductByIdentifier.mockResolvedValueOnce(createProduct("product-2"));
+
+    const response = await POST(
+      new Request("http://localhost/api/products", {
+        body: JSON.stringify({
+          site: "jb-hi-fi",
+          identifier: "810882",
+        }),
+        method: "POST",
+      }),
+    );
+
+    expect(response.status).toBe(201);
+    expect(service.addProductByIdentifier).toHaveBeenCalledWith({
+      site: "jb-hi-fi",
+      identifier: "810882",
+      targetPrice: undefined,
+    });
+  });
+
+  it("rejects mutation routes when TRACKER_API_TOKEN is configured and missing", async () => {
+    process.env.TRACKER_API_TOKEN = "secret-token";
+    const { POST } = await import("@/app/api/products/route");
+
+    const response = await POST(
+      new Request("http://localhost/api/products", {
+        body: JSON.stringify({
+          url: "https://www.jbhifi.com.au/products/test",
+        }),
+        method: "POST",
+      }),
+    );
+
+    expect(response.status).toBe(401);
+    await expect(response.json()).resolves.toEqual({
+      error: "Missing API token.",
+    });
+    expect(service.addProductByUrl).not.toHaveBeenCalled();
+  });
+
+  it("POST /api/products/[id]/refresh refreshes a product with a valid token", async () => {
+    process.env.TRACKER_API_TOKEN = "secret-token";
+    const { POST } = await import("@/app/api/products/[id]/refresh/route");
+    service.refreshProduct.mockResolvedValueOnce(createProduct("product-1"));
+
+    const response = await POST(
+      new Request("http://localhost/api/products/product-1/refresh", {
+        headers: {
+          authorization: "Bearer secret-token",
+        },
+        method: "POST",
+      }),
+      {
+        params: Promise.resolve({ id: "product-1" }),
+      },
+    );
+
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toEqual({
+      product: createProduct("product-1"),
+    });
+    expect(service.refreshProduct).toHaveBeenCalledWith("product-1", "manual");
+  });
+
+  it("POST /api/check-prices returns checked, succeeded, and failed counts", async () => {
+    const { POST } = await import("@/app/api/check-prices/route");
+    const product = createProduct("product-1");
+    service.refreshDueProducts.mockResolvedValueOnce({
+      checked: 2,
+      failed: [
+        {
+          error: "Fetch failed",
+          productId: "product-2",
+          title: "Broken product",
+          url: "https://www.jbhifi.com.au/products/broken",
+        },
+      ],
+      succeeded: [product],
+    });
+
+    const response = await POST(
+      new Request("http://localhost/api/check-prices", { method: "POST" }),
+    );
+
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toEqual({
+      checked: 2,
+      failed: [
+        {
+          error: "Fetch failed",
+          productId: "product-2",
+          title: "Broken product",
+          url: "https://www.jbhifi.com.au/products/broken",
+        },
+      ],
+      succeeded: [product],
+    });
+  });
+});
+
+function createProduct(id: string): Product {
+  const now = "2026-04-29T00:00:00.000Z";
+
+  return {
+    id,
+    title: `Product ${id}`,
+    url: `https://www.jbhifi.com.au/products/${id}`,
+    site: "jb-hi-fi",
+    sku: id,
+    productId: id,
+    currentPrice: 399,
+    currency: "AUD",
+    checkCadence: "new",
+    consecutiveStableChecks: 0,
+    createdAt: now,
+    lastCheckedAt: now,
+    nextCheckAt: "2026-04-29T06:00:00.000Z",
+    updatedAt: now,
+  };
+}
