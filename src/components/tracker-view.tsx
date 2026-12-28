@@ -41,7 +41,9 @@ export function TrackerView({
     site: activeMetadata ? undefined : selectedSite,
     sort,
   });
-  const productReturnHref = listHref === "/" ? undefined : listHref;
+  // Always pass the list, including "/" for the unfiltered home page; without it the
+  // product page can't tell "came from home" apart from a direct link.
+  const productReturnHref = listHref;
 
   return (
     <main className="mx-auto w-full max-w-[var(--size-shell)] px-4 py-4 sm:px-6 md:py-7 lg:px-8">

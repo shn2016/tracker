@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { mkdir, open, readFile, rename, stat, unlink } from "node:fs/promises";
 import path from "node:path";
 
@@ -16,16 +17,24 @@ export class JsonFileTrackerStore implements TrackerStore {
     this.lockPath = `${filePath}.lock`;
   }
 
+  /** The resolved data file this store reads and writes. */
+  get path(): string {
+    return this.filePath;
+  }
+
+  /**
+   * Reads the data. A missing file reads as empty but is NOT created: creating it here
+   * silently forked the data whenever a process resolved the path differently (e.g. a
+   * script started from another directory). The file is created on the first write,
+   * and a warning names the path so a wrong location is visible.
+   */
   async read(): Promise<TrackerData> {
-    await this.ensureFile();
-    const raw = await readFile(this.filePath, "utf8");
-    return normalizeData(JSON.parse(raw));
+    return this.readExisting();
   }
 
   async update<T>(mutator: (data: TrackerData) => T | Promise<T>): Promise<T> {
     const run = this.writeQueue.then(async () => {
       return this.withFileLock(async () => {
-        await this.ensureFileUnlocked();
         const data = await this.readExisting();
         const result = await mutator(data);
         await this.write(data);
@@ -52,32 +61,19 @@ export class JsonFileTrackerStore implements TrackerStore {
     await syncDirectory(path.dirname(this.filePath));
   }
 
-  private async ensureFile(): Promise<void> {
-    try {
-      await readFile(this.filePath, "utf8");
-    } catch (error) {
-      if (!isMissingFileError(error)) {
-        throw error;
-      }
-
-      await this.withFileLock(() => this.ensureFileUnlocked());
-    }
-  }
-
-  private async ensureFileUnlocked(): Promise<void> {
-    try {
-      await readFile(this.filePath, "utf8");
-    } catch (error) {
-      if (!isMissingFileError(error)) {
-        throw error;
-      }
-
-      await this.write(structuredClone(EMPTY_TRACKER_DATA));
-    }
-  }
-
   private async readExisting(): Promise<TrackerData> {
-    const raw = await readFile(this.filePath, "utf8");
+    let raw: string;
+    try {
+      raw = await readFile(this.filePath, "utf8");
+    } catch (error) {
+      if (!isMissingFileError(error)) {
+        throw error;
+      }
+
+      warnMissingDataFileOnce(this.filePath);
+      return structuredClone(EMPTY_TRACKER_DATA);
+    }
+
     return normalizeData(JSON.parse(raw));
   }
 
@@ -157,16 +153,53 @@ async function sleep(ms: number): Promise<void> {
   await new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-export function getDefaultDataPath(): string {
+/**
+ * Where the data file lives. A relative TRACKER_DATA_FILE (and the default) resolves
+ * against the project root, the nearest directory with a package.json, not the
+ * process's working directory. Otherwise the web app and a script started from another
+ * directory (cron, launchd, `tsx` run directly) would use different files.
+ */
+export function getDefaultDataPath(cwd: string = process.cwd()): string {
   const configuredPath = process.env.TRACKER_DATA_FILE;
-
-  if (configuredPath) {
-    return path.isAbsolute(configuredPath)
-      ? configuredPath
-      : path.join(/* turbopackIgnore: true */ process.cwd(), configuredPath);
+  if (configuredPath && path.isAbsolute(configuredPath)) {
+    return configuredPath;
   }
 
-  return path.join(process.cwd(), "data", "tracker.local.json");
+  const root = findProjectRoot(cwd) ?? cwd;
+  return path.join(
+    /* turbopackIgnore: true */ root,
+    configuredPath || path.join("data", "tracker.local.json"),
+  );
+}
+
+export function findProjectRoot(start: string): string | undefined {
+  let directory = path.resolve(start);
+  while (true) {
+    if (existsSync(path.join(directory, "package.json"))) {
+      return directory;
+    }
+
+    const parent = path.dirname(directory);
+    if (parent === directory) {
+      return undefined;
+    }
+
+    directory = parent;
+  }
+}
+
+const warnedMissingDataFiles = new Set<string>();
+
+function warnMissingDataFileOnce(filePath: string): void {
+  if (warnedMissingDataFiles.has(filePath)) {
+    return;
+  }
+
+  warnedMissingDataFiles.add(filePath);
+  console.warn(
+    `[tracker] No data file at ${filePath}; starting empty. It will be created on the first save. ` +
+      "If you expected existing data, check TRACKER_DATA_FILE.",
+  );
 }
 
 function normalizeData(data: unknown): TrackerData {

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 
+import { isProductUnavailable } from "@/lib/domain";
 import { MemoryTrackerStore } from "@/lib/testing/memory-store";
 import { PriceTrackerService } from "@/lib/tracker-service";
 
@@ -396,7 +397,12 @@ describe("PriceTrackerService", () => {
 
     expect(Date.now() - startedAt).toBeLessThan(500);
     expect(product.currentPrice).toBe(299);
-    expect(product.competitorOffers).toBeUndefined();
+    // Only the slow retailer times out; the others' results are still kept.
+    expect(product.competitorOffers).toMatchObject([
+      { retailerId: "total-tools", status: "error", error: expect.stringMatching(/timed out/i) },
+      { retailerId: "tool-kit-depot", status: "not-found" },
+      { retailerId: "sydney-tools", status: "not-found" },
+    ]);
   });
 
   it("does not block refreshing product prices when competitor lookup times out", async () => {
@@ -484,6 +490,80 @@ describe("PriceTrackerService", () => {
     );
   });
 
+  it("backs off failed checks, marks the price unavailable, and recovers on success", async () => {
+    const store = new MemoryTrackerStore();
+    const url = "https://www.bunnings.com.au/dewalt-dcd796_p0375784";
+    let now = new Date("2026-04-29T00:00:00.000Z");
+    let failing = false;
+    const service = new PriceTrackerService(store, async (requestedUrl) => {
+      if (requestedUrl !== url) return "<main>No matching products</main>";
+      if (failing) throw new Error("Retailer unavailable");
+      return bunningsHtml(299);
+    }, () => now, undefined, { random: () => 0.5 });
+    const product = await service.addProductByUrl({ url });
+    now = new Date(product.nextCheckAt);
+    failing = true;
+
+    for (const [index, hours] of [1, 2, 4, 8, 16, 24, 24].entries()) {
+      const nextCheckAt = new Date(now.getTime() + hours * 3_600_000).toISOString();
+      const result = await service.refreshDueProducts();
+      expect(result.checked).toBe(1);
+      expect(result.failed).toMatchObject([{ productId: product.id, nextCheckAt }]);
+      const [failedProduct] = (await store.read()).products;
+      expect(failedProduct).toMatchObject({
+        consecutiveFailures: index + 1,
+        currentPrice: 299,
+        lastCheckedAt: product.lastCheckedAt,
+        lastError: "Retailer unavailable",
+        lastFailedAt: now.toISOString(),
+      });
+      expect(isProductUnavailable(failedProduct)).toBe(index >= 4);
+      expect((await service.refreshDueProducts()).checked).toBe(0);
+      now = new Date(nextCheckAt);
+    }
+
+    failing = false;
+    const result = await service.refreshDueProducts();
+    expect(result.failed).toEqual([]);
+    expect(result.succeeded.map(({ id }) => id)).toEqual([product.id]);
+    const data = await store.read();
+    expect(isProductUnavailable(data.products[0])).toBe(false);
+    expect(data.products[0].lastError).toBeUndefined();
+    expect(data.products[0].lastFailedAt).toBeUndefined();
+    expect(data.priceHistory.map(({ source }) => source)).toEqual(["initial", "scheduled"]);
+    expect(data.notifications).toEqual([]);
+  });
+
+  it("requires opt-in to replace a different product at the same URL", async () => {
+    const store = new MemoryTrackerStore();
+    const url = "https://www.bunnings.com.au/dewalt-dcd796_p0375784";
+    let html = bunningsHtml(299);
+    const service = new PriceTrackerService(store, async (requestedUrl) =>
+      requestedUrl === url ? html : "<main>No matching products</main>",
+    );
+    const original = await service.addProductByUrl({ url });
+    html = bunningsHtml(279);
+    await service.refreshProduct(original.id);
+    const before = await store.read();
+    expect(before.notifications).toHaveLength(1);
+    html = bunningsHtml(199, "0123456").replaceAll("DeWalt DCD796 Drill", "Ryobi Circular Saw");
+
+    await expect(service.addProductByUrl({ url })).rejects.toThrow(/Tick "Replace"/);
+    expect(await store.read()).toEqual(before);
+
+    const replacement = await service.addProductByUrl({ url, replaceExisting: true });
+    expect(replacement.id).toBe(original.id);
+    expect(replacement).toMatchObject({ title: "Ryobi Circular Saw", currentPrice: 199 });
+    expect(await store.read()).toMatchObject({
+      products: [replacement],
+      priceHistory: [{ productId: replacement.id, price: 199, source: "initial" }],
+      notifications: [],
+    });
+
+    await service.deleteProduct(replacement.id);
+    expect(await store.read()).toEqual({ version: 1, products: [], priceHistory: [], notifications: [] });
+  });
+
   it("treats invalid nextCheckAt values as due during scheduled refreshes", async () => {
     const store = new MemoryTrackerStore();
     const now = new Date("2026-04-29T00:00:00.000Z");
@@ -532,6 +612,172 @@ describe("PriceTrackerService", () => {
     expect(data.products.find((product) => product.id === bad.id)?.nextCheckAt).toBe(
       "2026-04-29T01:00:00.000Z",
     );
+  });
+
+  describe("refusing to record a different product's price", () => {
+    const productUrl = "https://www.bunnings.com.au/dewalt-dcd796_p123";
+
+    it("rejects a refresh when the page now shows another product", async () => {
+      const store = new MemoryTrackerStore();
+      let html = bunningsHtml(299, "0375784");
+      const service = new PriceTrackerService(store, async (url) =>
+        url === productUrl ? html : "<main>No matching products</main>",
+      );
+      const product = await service.addProductByUrl({ url: productUrl });
+
+      // Same URL now serves a different item (different I/N, different title, cheaper).
+      html = bunningsHtmlWithoutSku({
+        price: 49,
+        relatedItemNumber: "0999999",
+        title: "Ozito 18V Cordless Glue Gun",
+      }).replace("Related item I/N", "<span data-locator=\"product-sku\">I/N</span>");
+
+      await expect(service.refreshProduct(product.id)).rejects.toThrow(
+        /no longer shows "DeWalt DCD796 Drill"/,
+      );
+      const data = await store.read();
+      expect(data.products[0]).toMatchObject({ currentPrice: 299, title: "DeWalt DCD796 Drill" });
+      expect(data.priceHistory).toHaveLength(1);
+      expect(data.notifications).toHaveLength(0);
+    });
+
+    it("rejects a page with an unrelated title even when no identifier is available", async () => {
+      const store = new MemoryTrackerStore();
+      let html = bunningsHtml(299);
+      const service = new PriceTrackerService(store, async (url) =>
+        url === productUrl ? html : "<main>No matching products</main>",
+      );
+      const product = await service.addProductByUrl({ url: productUrl });
+      await store.update((data) => {
+        delete data.products[0].sku;
+        delete data.products[0].productId;
+      });
+
+      html = `<html><body><h1>Power Tools</h1><span data-locator="product-price">$19</span></body></html>`;
+
+      await expect(service.refreshProduct(product.id)).rejects.toThrow(/no longer shows/);
+      expect((await store.read()).products[0].currentPrice).toBe(299);
+    });
+
+    it("still accepts the same product with a lightly edited title", async () => {
+      const store = new MemoryTrackerStore();
+      let html = bunningsHtml(299);
+      const service = new PriceTrackerService(store, async (url) =>
+        url === productUrl ? html : "<main>No matching products</main>",
+      );
+      const product = await service.addProductByUrl({ url: productUrl });
+
+      html = bunningsHtml(279).replaceAll("DeWalt DCD796 Drill", "DeWalt DCD796 18V Drill Driver");
+
+      await expect(service.refreshProduct(product.id)).resolves.toMatchObject({
+        currentPrice: 279,
+        title: "DeWalt DCD796 18V Drill Driver",
+      });
+    });
+
+    it("defers a scheduled refresh of a replaced product like any other failure", async () => {
+      const store = new MemoryTrackerStore();
+      const now = new Date("2026-04-29T00:00:00.000Z");
+      let html = bunningsHtml(299);
+      const service = new PriceTrackerService(
+        store,
+        async (url) => (url === productUrl ? html : "<main>No matching products</main>"),
+        () => now,
+      );
+      await service.addProductByUrl({ url: productUrl });
+      await store.update((data) => {
+        data.products[0].nextCheckAt = "2026-04-28T00:00:00.000Z";
+      });
+
+      html = `<html><body><h1>Power Tools</h1><span data-locator="product-price">$19</span></body></html>`;
+      const result = await service.refreshDueProducts();
+
+      expect(result.failed).toMatchObject([
+        { error: expect.stringMatching(/no longer shows/), nextCheckAt: "2026-04-29T01:00:00.000Z" },
+      ]);
+      expect((await store.read()).products[0].currentPrice).toBe(299);
+    });
+  });
+
+  describe("bulk notification reads", () => {
+    function seededStore(): MemoryTrackerStore {
+      const notification = (id: string, productId: string, readAt?: string) => ({
+        id,
+        productId,
+        type: "price-drop" as const,
+        price: 90,
+        message: "Price dropped.",
+        createdAt: "2026-04-29T00:00:00.000Z",
+        readAt,
+      });
+
+      return new MemoryTrackerStore({
+        version: 1,
+        products: [],
+        priceHistory: [],
+        notifications: [
+          notification("a1", "product-a"),
+          notification("a2", "product-a"),
+          notification("a3", "product-a", "2026-04-28T00:00:00.000Z"),
+          notification("b1", "product-b"),
+        ],
+      });
+    }
+
+    const readAtById = async (store: MemoryTrackerStore) =>
+      Object.fromEntries(
+        (await store.read()).notifications.map((entry) => [entry.id, entry.readAt]),
+      );
+
+    it("marks only the given product's unread notifications as read", async () => {
+      const store = seededStore();
+      const now = new Date("2026-04-30T00:00:00.000Z");
+      const service = new PriceTrackerService(store, async () => "", () => now);
+
+      await expect(service.markProductNotificationsRead("product-a")).resolves.toBe(2);
+      await expect(service.markProductNotificationsRead("product-a")).resolves.toBe(0);
+
+      expect(await readAtById(store)).toEqual({
+        a1: "2026-04-30T00:00:00.000Z",
+        a2: "2026-04-30T00:00:00.000Z",
+        a3: "2026-04-28T00:00:00.000Z",
+        b1: undefined,
+      });
+    });
+
+    it("keeps notifications created after the page opened unread", async () => {
+      const store = seededStore();
+      const openedAt = "2026-04-29T00:00:00.000Z";
+      const readAt = "2026-04-30T00:00:00.000Z";
+      await store.update((data) => {
+        data.notifications.find(({ id }) => id === "a2")!.createdAt =
+          "2026-04-29T00:00:00.001Z";
+      });
+      const service = new PriceTrackerService(store, async () => "", () => new Date(readAt));
+
+      await expect(service.markProductNotificationsRead("product-a", openedAt)).resolves.toBe(1);
+      expect(await readAtById(store)).toEqual({
+        a1: readAt,
+        a2: undefined,
+        a3: "2026-04-28T00:00:00.000Z",
+        b1: undefined,
+      });
+    });
+
+    it("marks every unread notification as read without touching read ones", async () => {
+      const store = seededStore();
+      const now = new Date("2026-04-30T00:00:00.000Z");
+      const service = new PriceTrackerService(store, async () => "", () => now);
+
+      await expect(service.markAllNotificationsRead()).resolves.toBe(3);
+
+      expect(await readAtById(store)).toEqual({
+        a1: "2026-04-30T00:00:00.000Z",
+        a2: "2026-04-30T00:00:00.000Z",
+        a3: "2026-04-28T00:00:00.000Z",
+        b1: "2026-04-30T00:00:00.000Z",
+      });
+    });
   });
 
   describe("concurrent refreshes of the same product", () => {

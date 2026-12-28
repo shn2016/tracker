@@ -15,7 +15,9 @@ const REQUEST_HEADERS = {
 export type FetchHtml = (url: string) => Promise<string>;
 
 export const DEFAULT_FETCH_TIMEOUT_MS = 15_000;
-export const DEFAULT_MAX_RESPONSE_BYTES = 1_500_000;
+// Retail pages are large: The Good Guys pages exceeded 1.5 MB and a JB Hi-Fi page
+// was 1.35 MB. The limit only guards against runaway responses.
+export const DEFAULT_MAX_RESPONSE_BYTES = 5_000_000;
 export const DEFAULT_MAX_REDIRECTS = 3;
 
 type FetchProductHtmlOptions = {
@@ -76,6 +78,14 @@ export async function fetchProductHtml(
       validateFetchUrl(nextUrl);
       if (!isAllowedRedirectHost(initialUrl, nextUrl)) {
         throw new Error(`Redirect to disallowed host: ${nextUrl.hostname}.`);
+      }
+
+      // Retailers (e.g. JB Hi-Fi) answer removed product URLs with a redirect to the
+      // homepage. Parsing that page as "the product" can only produce a wrong result.
+      if (nextUrl.pathname === "/" && initialUrl.pathname !== "/") {
+        throw new Error(
+          `${initialUrl.hostname} redirected this page to its homepage; the product may have been removed.`,
+        );
       }
 
       currentUrl = nextUrl;

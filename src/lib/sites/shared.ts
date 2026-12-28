@@ -52,6 +52,7 @@ export function parseProductWithSelectors(
   const config = mergeSelectors(selectors);
   const jsonLdProduct = getJsonLdProduct($);
   const offer = getFirstOffer(jsonLdProduct?.offers);
+  const offerPrice = getUnambiguousOfferPrice(jsonLdProduct?.offers);
   const embeddedProduct = getEmbeddedProduct($, html);
 
   const title = firstNonEmpty([
@@ -64,7 +65,7 @@ export function parseProductWithSelectors(
 
   const price = firstNumber([
     firstMoney($, config.price),
-    parseMoney(offer?.price),
+    offerPrice,
     parseMoney(offer?.lowPrice),
     embeddedProduct?.price,
     parseMoney(metaContent($, "product:price:amount")),
@@ -143,25 +144,56 @@ function firstText($: cheerio.CheerioAPI, selectors: string[]): string | undefin
   return undefined;
 }
 
+/**
+ * The price from the first selector that matches an element on the page.
+ *
+ * Selectors are ordered most specific first. Once the specific price element exists,
+ * a looser selector (like ".price") must not be tried: if the specific one is ambiguous
+ * ("Was $45.99 Now $37.99"), the next match is often a related product's price.
+ * Returning null lets the page's structured data decide instead.
+ */
 function firstMoney($: cheerio.CheerioAPI, selectors: string[]): number | null {
   for (const selector of selectors) {
     const element = $(selector).first();
+    if (!element.length) {
+      continue;
+    }
+
     const candidates = [
       element.attr("content"),
       element.attr("data-price"),
       element.attr("value"),
-      element.text(),
+      getPriceText($, element),
     ];
 
     for (const candidate of candidates) {
       const price = parseMoney(candidate);
-      if (price !== null) {
+      if (price !== null && price > 0) {
         return price;
       }
     }
+
+    return null;
   }
 
   return null;
+}
+
+/**
+ * Element text with superscript cents restored: `$37<sup>99</sup>` reads as "$3799"
+ * as plain text, which would be recorded as $3,799.
+ */
+function getPriceText($: cheerio.CheerioAPI, element: ReturnType<cheerio.CheerioAPI>): string {
+  const clone = element.clone();
+  clone.find("sup").each((_, sup) => {
+    const text = $(sup).text().trim();
+    if (/^\d{2}$/.test(text)) {
+      $(sup).replaceWith(`.${text}`);
+    }
+  });
+
+  // "$37.<sup>99</sup>" would now read "$37..99".
+  return clone.text().replace(/\.\s*\.(\d{2})/, ".$1");
 }
 
 function firstImage($: cheerio.CheerioAPI, selectors: string[]): string | undefined {
@@ -255,15 +287,10 @@ function getShopifyProductRecord(value: unknown): JsonRecord | undefined {
     return undefined;
   }
 
-  if (isRecord(value.product)) {
-    return value.product;
-  }
-
-  if (Array.isArray(value.products)) {
-    return value.products.find(isRecord);
-  }
-
-  return undefined;
+  // Only a product page's meta has a single `product`. A `products` list belongs to a
+  // collection/search page (where removed products often redirect), and its first entry
+  // is some other product, so it must never supply this product's title or price.
+  return isRecord(value.product) ? value.product : undefined;
 }
 
 function getJsonLdProduct($: cheerio.CheerioAPI): JsonRecord | undefined {
@@ -315,6 +342,21 @@ function getFirstOffer(value: unknown): JsonRecord | undefined {
   }
 
   return undefined;
+}
+
+/**
+ * The JSON-LD offer price, or null when the offers disagree (e.g. variants at different
+ * prices): picking the first one would silently track whichever variant is listed first.
+ */
+function getUnambiguousOfferPrice(value: unknown): number | null {
+  const offers = (Array.isArray(value) ? value : [value]).filter(isRecord);
+  const prices = new Set(
+    offers
+      .map((offer) => parseMoney(offer.price))
+      .filter((price): price is number => price !== null),
+  );
+
+  return prices.size === 1 ? prices.values().next().value ?? null : null;
 }
 
 function hasType(value: JsonRecord, expected: string): boolean {
@@ -487,9 +529,10 @@ function firstNonEmpty(values: Array<string | undefined | null>): string | undef
   return undefined;
 }
 
+/** The first real price. $0 (placeholders, "call for price") is never one. */
 function firstNumber(values: Array<number | null | undefined>): number | null {
   for (const value of values) {
-    if (typeof value === "number" && Number.isFinite(value)) {
+    if (typeof value === "number" && Number.isFinite(value) && value > 0) {
       return value;
     }
   }

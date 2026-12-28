@@ -71,6 +71,10 @@ export function AddProductForm({
           <TargetPriceField />
           <SubmitAddButton label="Track URL" />
         </div>
+        <label className="inline-flex w-fit cursor-pointer items-center gap-2 text-sm font-bold text-muted">
+          <input className="size-4 accent-current" name="replaceExisting" type="checkbox" />
+          Replace if this URL is already tracked but now shows a different product
+        </label>
         <FormToast state={state} />
       </form>
 

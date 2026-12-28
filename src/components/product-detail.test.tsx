@@ -33,6 +33,16 @@ describe("ProductDetail", () => {
     expect(html).toContain("$399.00");
   });
 
+  it("shows why the stored price may be out of date after repeated failures", () => {
+    const product = { ...createProduct(), consecutiveFailures: 5, lastError: "Product page missing" };
+    const html = renderToStaticMarkup(<ProductDetail product={product} />);
+
+    expect(html).toContain('role="status"');
+    expect(html).toMatch(/The last .*5.* checks failed/);
+    expect(html).toContain("Last error: Product page missing");
+    expect(html).toContain("$399.00");
+  });
+
   it("uses retailer-specific labels for identifiers", () => {
     const product = createProduct();
     product.site = "bunnings";
@@ -43,6 +53,26 @@ describe("ProductDetail", () => {
 
     expect(html).toContain("I/N 0106531");
     expect(html).not.toContain("SKU 0106531");
+  });
+
+  it("says a searched retailer had no match instead of asking for a refresh", () => {
+    const product = createProduct();
+    product.competitorCheckedAt = "2026-04-29T08:00:00.000Z";
+    product.competitorOffers = [
+      {
+        checkedAt: "2026-04-29T08:00:00.000Z",
+        currency: "AUD",
+        retailerId: "the-good-guys",
+        retailerLabel: "The Good Guys",
+        status: "not-found",
+      },
+    ];
+
+    const html = renderToStaticMarkup(<ProductDetail product={product} />);
+
+    expect(html).toContain("No matching product found at this retailer.");
+    // Bing Lee has no offer at all, so it still gets the refresh hint.
+    expect(html).toContain("Refresh this product to search this retailer.");
   });
 });
 

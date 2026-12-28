@@ -14,12 +14,15 @@ export const chemistWarehouseAdapter: SiteAdapter = {
   parse(html, url) {
     const parsed = parseProductWithSelectors(html, url, {
       title: ["h1", ".product-title", "[data-testid='product-title']"],
+      // h2.display-l is the product's own price on current pages (checked against the
+      // live site). It must come before the generic selectors, which can match a
+      // related product's price elsewhere on the page.
       price: [
+        "h2.display-l",
         "[data-testid='product-price']",
         ".product-price",
         ".Price",
         ".price",
-        "h2.display-l",
       ],
       sku: ["[data-testid='sku']", ".sku", "[itemprop='sku']"],
       productId: [

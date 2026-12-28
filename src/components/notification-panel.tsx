@@ -8,6 +8,7 @@ import { useActionState, useEffect } from "react";
 import { useFormStatus } from "react-dom";
 
 import {
+  markAllNotificationsReadStateAction,
   markNotificationReadStateAction,
   type ActionState,
 } from "@/app/actions";
@@ -28,6 +29,7 @@ export function NotificationPanel({
   }
 
   const unreadCount = notifications.filter((notification) => !notification.readAt).length;
+  const visibleNotifications = selectVisibleNotifications(notifications);
 
   return (
     <section
@@ -43,14 +45,17 @@ export function NotificationPanel({
             {unreadCount} unread
           </h2>
         </div>
-        <span className="inline-flex min-h-9 items-center gap-2 rounded-pill border border-line bg-surface-solid px-3 text-xs font-extrabold text-muted shadow-tight">
-          <Bell aria-hidden="true" size={14} />
-          {notifications.length} total
-        </span>
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="inline-flex min-h-9 items-center gap-2 rounded-pill border border-line bg-surface-solid px-3 text-xs font-extrabold text-muted shadow-tight">
+            <Bell aria-hidden="true" size={14} />
+            {notifications.length} total
+          </span>
+          {unreadCount > 0 ? <MarkAllReadForm /> : null}
+        </div>
       </div>
 
       <div className="mt-4 grid gap-2">
-        {notifications.slice(0, 6).map((notification) => (
+        {visibleNotifications.map((notification) => (
           <NotificationRow key={notification.id} notification={notification} />
         ))}
       </div>
@@ -142,7 +147,32 @@ function MarkAsReadForm({
   );
 }
 
-function MarkAsReadButton(): React.JSX.Element {
+function MarkAllReadForm(): React.JSX.Element {
+  const router = useRouter();
+  const [state, formAction] = useActionState(
+    markAllNotificationsReadStateAction,
+    initialState,
+  );
+
+  useEffect(() => {
+    if (!state.ok) {
+      return;
+    }
+
+    router.refresh();
+  }, [router, state.ok, state.message]);
+
+  return (
+    <form action={formAction}>
+      <MarkAsReadButton label="Mark all read" />
+      {state.message ? (
+        <ActionToast message={state.message} tone={state.ok ? "success" : "danger"} />
+      ) : null}
+    </form>
+  );
+}
+
+function MarkAsReadButton({ label = "Mark read" }: { label?: string }): React.JSX.Element {
   const { pending } = useFormStatus();
 
   return (
@@ -156,9 +186,26 @@ function MarkAsReadButton(): React.JSX.Element {
       ) : (
         <CheckCircle2 aria-hidden="true" size={16} />
       )}
-      Mark read
+      {label}
     </button>
   );
+}
+
+const MAX_VISIBLE_NOTIFICATIONS = 6;
+
+/**
+ * Every unread notification is shown (newest first) so each one can be reached and
+ * cleared. Read ones only fill the remaining space, up to the usual limit.
+ */
+export function selectVisibleNotifications<T extends Pick<NotificationListItem, "createdAt" | "readAt">>(
+  notifications: T[],
+  limit = MAX_VISIBLE_NOTIFICATIONS,
+): T[] {
+  const newestFirst = [...notifications].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  const unread = newestFirst.filter((notification) => !notification.readAt);
+  const read = newestFirst.filter((notification) => notification.readAt);
+
+  return [...unread, ...read.slice(0, Math.max(0, limit - unread.length))];
 }
 
 function formatNotificationType(type: NotificationListItem["type"]): string {

@@ -72,6 +72,19 @@ describe("fetchProductHtml", () => {
     ]);
   });
 
+  it("rejects a product URL that redirects to the retailer's homepage", async () => {
+    // JB Hi-Fi answers removed products with `302 Location: https://www.jbhifi.com.au/`.
+    await expect(
+      fetchProductHtml("https://www.jbhifi.com.au/products/removed-product", {
+        fetchImpl: async () =>
+          new Response(null, {
+            status: 302,
+            headers: { location: "https://www.jbhifi.com.au/" },
+          }),
+      }),
+    ).rejects.toThrow(/redirected this page to its homepage/);
+  });
+
   it("rejects redirects to disallowed hosts", async () => {
     await expect(
       fetchProductHtml("https://www.bunnings.com.au/product_p123", {

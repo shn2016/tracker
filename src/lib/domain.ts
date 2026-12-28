@@ -42,9 +42,20 @@ export type Product = {
   lastCheckedAt: string;
   lastChangeAt?: string;
   nextCheckAt: string;
+  /** Scheduled checks that failed in a row; reset by the next successful check. */
+  consecutiveFailures?: number;
+  lastError?: string;
+  lastFailedAt?: string;
   createdAt: string;
   updatedAt: string;
 };
+
+/** After this many failed checks in a row the stored price is shown as unavailable. */
+export const UNAVAILABLE_AFTER_FAILURES = 5;
+
+export function isProductUnavailable(product: Pick<Product, "consecutiveFailures">): boolean {
+  return (product.consecutiveFailures ?? 0) >= UNAVAILABLE_AFTER_FAILURES;
+}
 
 export type PriceHistory = {
   id: string;

@@ -23,6 +23,16 @@ describe("ProductTable", () => {
     expect(html).not.toContain('title="https://www.jbhifi.com.au/products/test"');
   });
 
+  it.each([[undefined, false], [4, false], [5, true]] as const)(
+    "renders the unavailable badge for failure count %s when expected",
+    (consecutiveFailures, unavailable) => {
+      const product = { ...createProduct(), consecutiveFailures };
+      const html = renderToStaticMarkup(<ProductTable products={[product]} />);
+
+      expect(html.includes("Unavailable")).toBe(unavailable);
+    },
+  );
+
   it("uses retailer-specific identifier labels when provided", () => {
     const html = renderToStaticMarkup(
       <ProductTable

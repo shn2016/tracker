@@ -4,6 +4,7 @@ import Link from "next/link";
 import { ProductListActions } from "@/components/product-actions";
 import { formatProductDisplayTime } from "@/components/product-card";
 import { RetailerLogo } from "@/components/retailer-logo";
+import { UnavailableBadge } from "@/components/unavailable-badge";
 import type { DashboardProduct } from "@/lib/domain";
 import { formatCurrency } from "@/lib/money";
 import { getProductLookupValue } from "@/lib/product-identifiers";
@@ -69,8 +70,9 @@ function ProductRow({
               />
             ) : null}
           </span>
-          <span className="min-w-0">
+          <span className="grid min-w-0 gap-1">
             <strong className="block truncate text-sm font-black">{product.title}</strong>
+            <UnavailableBadge product={product} />
           </span>
         </Link>
       </td>

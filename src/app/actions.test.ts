@@ -5,7 +5,10 @@ import type { Product } from "@/lib/domain";
 const service = {
   addProductByIdentifier: vi.fn(),
   addProductByUrl: vi.fn(),
+  deleteProduct: vi.fn(),
+  markAllNotificationsRead: vi.fn(),
   markNotificationRead: vi.fn(),
+  markProductNotificationsRead: vi.fn(),
   refreshDueProducts: vi.fn(),
   refreshProduct: vi.fn(),
   updateTargetPrice: vi.fn(),
@@ -55,6 +58,7 @@ describe("checkDueProductsAction", () => {
       ok: true,
     });
     expect(service.addProductByUrl).toHaveBeenCalledWith({
+      replaceExisting: false,
       targetPrice: 250,
       url: "https://www.bunnings.com.au/test_p123",
     });
@@ -118,6 +122,73 @@ describe("checkDueProductsAction", () => {
     });
     expect(service.markNotificationRead).toHaveBeenCalledWith("notification-1");
     expect(revalidatePath).toHaveBeenCalledWith("/");
+  });
+
+  it("returns to the home list after deleting a product opened from home", async () => {
+    const { deleteProductAction } = await import("@/app/actions");
+    const { redirect } = await import("next/navigation");
+    const formData = new FormData();
+    formData.set("productId", "product-1");
+    formData.set("returnTo", "/");
+
+    await deleteProductAction(formData);
+
+    expect(service.deleteProduct).toHaveBeenCalledWith("product-1");
+    expect(redirect).toHaveBeenCalledWith("/");
+  });
+
+  it.each(["//evil.example/x", "/\\evil.example/x", "https://evil.example/x"])(
+    "never redirects off-site after deleting (returnTo %j)",
+    async (returnTo) => {
+      const { deleteProductAction } = await import("@/app/actions");
+      const { redirect } = await import("next/navigation");
+      const formData = new FormData();
+      formData.set("productId", "product-1");
+      formData.set("returnTo", returnTo);
+
+      await deleteProductAction(formData);
+
+      expect(service.deleteProduct).toHaveBeenCalledWith("product-1");
+      expect(redirect).not.toHaveBeenCalled();
+    },
+  );
+
+  it("marks all notifications as read and reports how many", async () => {
+    const { markAllNotificationsReadStateAction } = await import("@/app/actions");
+    service.markAllNotificationsRead.mockResolvedValueOnce(3);
+
+    await expect(markAllNotificationsReadStateAction()).resolves.toEqual({
+      ok: true,
+      message: "3 notifications marked as read.",
+    });
+    expect(revalidatePath).toHaveBeenCalledWith("/");
+  });
+
+  it("marks a product's notifications read when its page opens", async () => {
+    const { markProductNotificationsReadAction } = await import("@/app/actions");
+    service.markProductNotificationsRead.mockResolvedValueOnce(2);
+    const openedAt = "2026-04-29T08:00:00.000Z";
+
+    await markProductNotificationsReadAction("product-1", openedAt);
+
+    expect(service.markProductNotificationsRead).toHaveBeenCalledWith("product-1", openedAt);
+    expect(revalidatePath).toHaveBeenCalledWith("/");
+  });
+
+  it("skips revalidation when opening a product with nothing unread", async () => {
+    const { markProductNotificationsReadAction } = await import("@/app/actions");
+    service.markProductNotificationsRead.mockResolvedValueOnce(0);
+
+    await markProductNotificationsReadAction("product-1");
+
+    expect(revalidatePath).not.toHaveBeenCalled();
+  });
+
+  it("never throws from the product-page mark-read action", async () => {
+    const { markProductNotificationsReadAction } = await import("@/app/actions");
+    service.markProductNotificationsRead.mockRejectedValueOnce(new Error("lock timeout"));
+
+    await expect(markProductNotificationsReadAction("product-1")).resolves.toBeUndefined();
   });
 
   it("refreshes competitor prices with explicit feedback", async () => {

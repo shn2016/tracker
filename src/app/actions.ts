@@ -5,6 +5,7 @@ import { redirect } from "next/navigation";
 
 import type { SiteId } from "@/lib/domain";
 import { parseMoney } from "@/lib/money";
+import { getSafeInternalPath } from "@/lib/return-path";
 import { getTrackerService } from "@/lib/runtime";
 import { parseSiteId } from "@/lib/sites/metadata";
 
@@ -22,7 +23,8 @@ export async function addProductAction(
   try {
     const url = String(formData.get("url") ?? "");
     const targetPrice = parseOptionalPrice(formData.get("targetPrice"));
-    const product = await getTrackerService().addProductByUrl({ url, targetPrice });
+    const replaceExisting = formData.get("replaceExisting") === "on";
+    const product = await getTrackerService().addProductByUrl({ url, targetPrice, replaceExisting });
 
     revalidateDashboards();
     return {
@@ -225,7 +227,7 @@ export async function markNotificationReadStateAction(
 
 export async function deleteProductAction(formData: FormData): Promise<void> {
   const productId = String(formData.get("productId") ?? "");
-  const returnTo = getSafeReturnPath(String(formData.get("returnTo") ?? ""));
+  const returnTo = getSafeInternalPath(String(formData.get("returnTo") ?? ""));
 
   await getTrackerService().deleteProduct(productId);
   revalidateDashboards();
@@ -257,12 +259,41 @@ function getErrorMessage(error: unknown, fallback: string): string {
   return fallback;
 }
 
-function getSafeReturnPath(value: string): string | undefined {
-  if (!value.startsWith("/") || value.startsWith("//")) {
-    return undefined;
-  }
+export async function markAllNotificationsReadStateAction(): Promise<ActionState> {
+  try {
+    const marked = await getTrackerService().markAllNotificationsRead();
 
-  return value;
+    revalidateDashboards();
+    return {
+      ok: true,
+      message: marked
+        ? `${pluralize(marked, "notification")} marked as read.`
+        : "No unread notifications.",
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      message: getErrorMessage(error, "Something went wrong while updating notifications."),
+    };
+  }
+}
+
+/**
+ * Called when a product page is opened, so its notifications count as seen.
+ * Best-effort: a failure here must never break the product page.
+ */
+export async function markProductNotificationsReadAction(
+  productId: string,
+  openedAt?: string,
+): Promise<void> {
+  try {
+    const marked = await getTrackerService().markProductNotificationsRead(productId, openedAt);
+    if (marked) {
+      revalidateDashboards();
+    }
+  } catch {
+    // Leave them unread; the user can still mark them from the dashboard.
+  }
 }
 
 function revalidateDashboards(): void {

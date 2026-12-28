@@ -15,8 +15,12 @@ type CompetitorLookupInput = {
   checkedAt: string;
   fetchHtml: FetchHtml;
   productId?: string;
+  /** The tracked product's own price, used to reject implausible competitor prices. */
+  referencePrice?: number;
   site: SiteId;
   sku?: string;
+  /** Per-retailer time limit. A slow retailer becomes an error; the others still count. */
+  timeoutMs?: number;
   title: string;
 };
 
@@ -26,6 +30,19 @@ type CompetitorCandidate = {
   score: number;
   title: string;
 };
+
+/** What we know about the tracked product, for deciding whether a listing is the same item. */
+type SourceProfile = {
+  model?: string;
+  specs: Set<string>;
+  tokens: Set<string>;
+};
+
+// A competitor's price for the *same* product is never a quarter or less of ours, or
+// four times or more. Outside that range we've almost certainly matched an accessory, a
+// part, a bundle, or a stray number on the page.
+const MIN_PLAUSIBLE_PRICE_RATIO = 0.25;
+const MAX_PLAUSIBLE_PRICE_RATIO = 4;
 
 const COMPETITORS_BY_SITE: Record<SiteId, CompetitorConfig[]> = {
   bunnings: [
@@ -88,8 +105,10 @@ export async function lookupCompetitorOffers({
   checkedAt,
   fetchHtml,
   productId,
+  referencePrice,
   site,
   sku,
+  timeoutMs,
   title,
 }: CompetitorLookupInput): Promise<CompetitorOffer[]> {
   const competitors = COMPETITORS_BY_SITE[site];
@@ -98,17 +117,31 @@ export async function lookupCompetitorOffers({
   }
 
   const queries = buildCompetitorQueries({ productId, sku, title });
+  const source = buildSourceProfile(title);
 
+  // Each retailer gets its own time limit, so one slow site can't discard the results
+  // of the others (previously one shared limit threw every result away).
   return Promise.all(
-    competitors.map((competitor) =>
-      lookupCompetitorOffer({
+    competitors.map((competitor) => {
+      const lookup = lookupCompetitorOffer({
         checkedAt,
         competitor,
         fetchHtml,
         queries,
-        sourceTitle: title,
-      }),
-    ),
+        referencePrice,
+        source,
+      });
+
+      return timeoutMs
+        ? resolveWithin(lookup, timeoutMs, () =>
+            createErrorOffer({
+              checkedAt,
+              competitor,
+              message: `Timed out after ${Math.round(timeoutMs / 100) / 10}s.`,
+            }),
+          )
+        : lookup;
+    }),
   );
 }
 
@@ -117,58 +150,64 @@ async function lookupCompetitorOffer({
   competitor,
   fetchHtml,
   queries,
-  sourceTitle,
+  referencePrice,
+  source,
 }: {
   checkedAt: string;
   competitor: CompetitorConfig;
   fetchHtml: FetchHtml;
   queries: string[];
-  sourceTitle: string;
+  referencePrice?: number;
+  source: SourceProfile;
 }): Promise<CompetitorOffer> {
   let firstError: unknown;
+  const isAcceptablePrice = (price: number | null): price is number =>
+    price !== null && isPlausiblePrice(price, referencePrice);
 
   for (const query of queries) {
     for (const searchUrl of competitor.searchUrls(query)) {
       try {
         const html = await fetchHtml(searchUrl);
-        const candidate = findBestCompetitorCandidate({
-          competitor,
-          html,
-          sourceTitle,
-        }) ?? parseCompetitorProductPage({
-          competitor,
-          html,
-          sourceTitle,
-          url: searchUrl,
-        });
+        // A retailer's own search sometimes redirects straight to the product, so its
+        // page may itself be the product. A web search results page never is: it echoes
+        // the query (so its title "matches") and is full of unrelated prices.
+        const candidate =
+          findBestCompetitorCandidate({ competitor, html, source }) ??
+          (isWebSearchUrl(searchUrl)
+            ? undefined
+            : parseCompetitorProductPage({
+                competitor,
+                html,
+                requireProductEvidence: true,
+                source,
+                url: searchUrl,
+              }));
 
         if (!candidate) {
           continue;
         }
 
-        if (candidate.price !== null) {
+        if (isAcceptablePrice(candidate.price)) {
           return createFoundOffer({ candidate, checkedAt, competitor });
+        }
+
+        // No usable price on the listing (missing, ambiguous like "Was $X Now $Y", or
+        // implausible): read the product page itself.
+        if (candidate.href === searchUrl) {
+          continue;
         }
 
         try {
           const productHtml = await fetchHtml(candidate.href);
-          const productCandidate = findBestCompetitorCandidate({
+          const productCandidate = parseCompetitorProductPage({
             competitor,
             html: productHtml,
-            sourceTitle,
-          }) ?? parseCompetitorProductPage({
-            competitor,
-            html: productHtml,
-            sourceTitle,
+            source,
             url: candidate.href,
           });
 
-          if (productCandidate?.price !== null && productCandidate?.price !== undefined) {
-            return createFoundOffer({
-              candidate: productCandidate,
-              checkedAt,
-              competitor,
-            });
+          if (productCandidate && isAcceptablePrice(productCandidate.price)) {
+            return createFoundOffer({ candidate: productCandidate, checkedAt, competitor });
           }
         } catch (error) {
           firstError ??= error;
@@ -180,14 +219,11 @@ async function lookupCompetitorOffer({
   }
 
   if (firstError) {
-    return {
+    return createErrorOffer({
       checkedAt,
-      currency: "AUD",
-      error: firstError instanceof Error ? firstError.message : String(firstError),
-      retailerId: competitor.id,
-      retailerLabel: competitor.label,
-      status: "error",
-    };
+      competitor,
+      message: firstError instanceof Error ? firstError.message : String(firstError),
+    });
   }
 
   return {
@@ -202,45 +238,47 @@ async function lookupCompetitorOffer({
 function findBestCompetitorCandidate({
   competitor,
   html,
-  sourceTitle,
+  source,
 }: {
   competitor: CompetitorConfig;
   html: string;
-  sourceTitle: string;
+  source: SourceProfile;
 }): CompetitorCandidate | undefined {
   const $ = cheerio.load(html);
-  const sourceTokens = getTitleTokens(sourceTitle);
-  const sourceModel = extractModelNumber(sourceTitle);
-  const candidates: CompetitorCandidate[] = [
-    ...parseJsonLdCandidates($, competitor, sourceTokens, sourceModel),
-  ];
+  const candidates: CompetitorCandidate[] = [...parseJsonLdCandidates($, competitor, source)];
 
   $("a[href]").each((_, element) => {
-    const href = resolveCompetitorHref($(element).attr("href"), competitor.baseUrl);
+    const anchor = $(element);
+    const href = resolveCompetitorHref(anchor.attr("href"), competitor.baseUrl);
     if (!href || isLowValueHref(href)) {
       return;
     }
 
-    const card = $(element).closest(
-      "article, li, [data-testid*='product'], [class*='product']",
-    );
-    const textSource = card.length ? card.text() : $(element).parent().text();
-    const title = normalizeText($(element).text()) || normalizeText(textSource);
-    if (!title || !hasUsefulTitleOverlap(title, sourceTokens)) {
+    const card = anchor.closest("article, li, [data-testid*='product'], [class*='product']");
+    const textSource = card.length ? card.text() : anchor.parent().text();
+    // Prefer what names *this link*. Falling back to the whole card's text gave titles
+    // like "New Was: $2999.00 Now: $2279.00 Sale Login…", and let a brand-logo link
+    // inherit the product's name.
+    const title =
+      normalizeText(anchor.text()) ||
+      normalizeText(anchor.attr("title") ?? "") ||
+      normalizeText(anchor.find("img[alt]").first().attr("alt") ?? "") ||
+      normalizeText(card.find("h2, h3, h4, [class*='title'], [class*='name']").first().text());
+    if (!title || !isSameProduct(title, source)) {
       return;
     }
 
     candidates.push({
       href,
       price: parseMoney(textSource),
-      score: scoreCandidateTitle(title, sourceTokens, sourceModel),
+      score: scoreCandidateTitle(title, source),
       title,
     });
   });
 
-  return candidates
-    .filter((candidate) => candidate.score >= getMinimumCandidateScore(sourceTokens, sourceModel))
-    .sort((a, b) => b.score - a.score || Number(b.price !== null) - Number(a.price !== null))[0];
+  return candidates.sort(
+    (a, b) => b.score - a.score || Number(b.price !== null) - Number(a.price !== null),
+  )[0];
 }
 
 function createFoundOffer({
@@ -264,47 +302,89 @@ function createFoundOffer({
   };
 }
 
+function createErrorOffer({
+  checkedAt,
+  competitor,
+  message,
+}: {
+  checkedAt: string;
+  competitor: CompetitorConfig;
+  message: string;
+}): CompetitorOffer {
+  return {
+    checkedAt,
+    currency: "AUD",
+    error: message,
+    retailerId: competitor.id,
+    retailerLabel: competitor.label,
+    status: "error",
+  };
+}
+
 function parseCompetitorProductPage({
   competitor,
   html,
-  sourceTitle,
+  requireProductEvidence = false,
+  source,
   url,
 }: {
   competitor: CompetitorConfig;
   html: string;
-  sourceTitle: string;
+  /** Set when the page might not be a product page at all (e.g. a search page). */
+  requireProductEvidence?: boolean;
+  source: SourceProfile;
   url: string;
 }): CompetitorCandidate | undefined {
   const $ = cheerio.load(html);
-  const sourceTokens = getTitleTokens(sourceTitle);
-  const sourceModel = extractModelNumber(sourceTitle);
+  if (requireProductEvidence && !hasProductEvidence($)) {
+    return undefined;
+  }
+
   const title =
     normalizeText($("h1").first().text()) ||
     normalizeText($("meta[property='og:title']").attr("content") ?? "") ||
-    normalizeText($("title").first().text()) ||
-    sourceTitle;
+    normalizeText($("title").first().text());
+  if (!title || !isSameProduct(title, source)) {
+    return undefined;
+  }
+
+  // No whole-<body> fallback: the first amount anywhere on a page is as likely to be
+  // a shipping threshold or a related product as this product's price.
   const price =
     parseStructuredProductPrice($, html) ??
     parseMoney(
       $("[itemprop='price'], [class*='price'], [data-price], [data-price-amount]").first().text(),
-    ) ??
-    parseMoney($("body").text());
-  const canonicalUrl =
-    $("link[rel='canonical']").attr("href") ??
-    $("meta[property='og:url']").attr("content") ??
-    url;
-  const score = scoreCandidateTitle(title, sourceTokens, sourceModel);
-
-  if (price === null || score < getMinimumCandidateScore(sourceTokens, sourceModel)) {
+    );
+  if (price === null) {
     return undefined;
   }
 
-  return {
-    href: absolutizeUrl(canonicalUrl, competitor.baseUrl) ?? url,
-    price,
-    score,
-    title,
-  };
+  // The offer URL must be on the competitor's site. Never fall back to whatever URL was
+  // fetched: that is how a bing.com search URL ended up stored as an "offer".
+  const href =
+    absolutizeUrl($("link[rel='canonical']").attr("href"), competitor.baseUrl) ??
+    absolutizeUrl($("meta[property='og:url']").attr("content"), competitor.baseUrl) ??
+    absolutizeUrl(url, competitor.baseUrl);
+  if (!href) {
+    return undefined;
+  }
+
+  return { href, price, score: scoreCandidateTitle(title, source), title };
+}
+
+function hasProductEvidence($: cheerio.CheerioAPI): boolean {
+  if (
+    $("meta[property='og:type']").attr("content")?.toLowerCase() === "product" ||
+    $("meta[property='product:price:amount'], [itemprop='price']").length > 0
+  ) {
+    return true;
+  }
+
+  let found = false;
+  $("script[type='application/ld+json']").each((_, element) => {
+    found ||= /"@type"\s*:\s*"Product"/i.test($(element).html() ?? "");
+  });
+  return found;
 }
 
 function buildCompetitorQueries({
@@ -329,21 +409,41 @@ function extractModelNumber(title: string): string | undefined {
   return title.match(/\b[A-Z]{2,}[A-Z0-9-]{4,}\b/)?.[0];
 }
 
-function hasUsefulTitleOverlap(title: string, sourceTokens: Set<string>): boolean {
-  const candidateTokens = getTitleTokens(title);
-  if (!candidateTokens.size || !sourceTokens.size) {
+function buildSourceProfile(title: string): SourceProfile {
+  return {
+    model: extractModelNumber(title),
+    specs: getSpecTokens(title),
+    tokens: getTitleTokens(title),
+  };
+}
+
+/**
+ * Whether a competitor's listing title describes the tracked product.
+ *
+ * With a model number (e.g. DCZ801P3-XE) the title must contain it. Without one, the
+ * title must share enough words *and* every specification from ours: tokens with digits
+ * such as "m4", "14", "1tb", "18v", "16". Words alone matched "MacBook Pro M4 Pro" to an
+ * M5 model, because short tokens like "m4"/"m5" were ignored.
+ */
+function isSameProduct(title: string, source: SourceProfile): boolean {
+  if (source.model) {
+    return normalizeIdentifier(title).includes(normalizeIdentifier(source.model));
+  }
+
+  const tokens = getTitleTokens(title);
+  const shared = Array.from(tokens).filter((token) => source.tokens.has(token)).length;
+  if (shared < Math.min(2, source.tokens.size)) {
     return false;
   }
 
-  const shared = Array.from(candidateTokens).filter((token) => sourceTokens.has(token));
-  return shared.length >= Math.min(2, sourceTokens.size);
+  const candidateSpecs = getSpecTokens(title);
+  return Array.from(source.specs).every((spec) => candidateSpecs.has(spec));
 }
 
 function parseJsonLdCandidates(
   $: cheerio.CheerioAPI,
   competitor: CompetitorConfig,
-  sourceTokens: Set<string>,
-  sourceModel?: string,
+  source: SourceProfile,
 ): CompetitorCandidate[] {
   const candidates: CompetitorCandidate[] = [];
 
@@ -357,8 +457,7 @@ function parseJsonLdCandidates(
       collectJsonLdCandidates(JSON.parse(decodeHtmlEntities(raw)), {
         candidates,
         competitor,
-        sourceModel,
-        sourceTokens,
+        source,
       });
     } catch {
       // Retail pages often contain third-party JSON-LD fragments. Ignore malformed blocks.
@@ -373,8 +472,7 @@ function collectJsonLdCandidates(
   context: {
     candidates: CompetitorCandidate[];
     competitor: CompetitorConfig;
-    sourceModel?: string;
-    sourceTokens: Set<string>;
+    source: SourceProfile;
   },
 ): void {
   if (Array.isArray(value)) {
@@ -408,14 +506,14 @@ function collectJsonLdCandidates(
     typeof value.url === "string" ? value.url : undefined,
     context.competitor.baseUrl,
   );
-  if (!title || !href || !hasUsefulTitleOverlap(title, context.sourceTokens)) {
+  if (!title || !href || !isSameProduct(title, context.source)) {
     return;
   }
 
   context.candidates.push({
     href,
     price: parseJsonLdOfferPrice(value.offers),
-    score: scoreCandidateTitle(title, context.sourceTokens, context.sourceModel),
+    score: scoreCandidateTitle(title, context.source),
     title,
   });
 }
@@ -448,33 +546,56 @@ function parseJsonLdOfferPrice(value: unknown): number | null {
   return null;
 }
 
-function scoreCandidateTitle(
-  title: string,
-  sourceTokens: Set<string>,
-  sourceModel?: string,
-): number {
+function scoreCandidateTitle(title: string, source: SourceProfile): number {
   const candidateTokens = getTitleTokens(title);
   const sharedTokenCount = Array.from(candidateTokens).filter((token) =>
-    sourceTokens.has(token),
+    source.tokens.has(token),
   ).length;
-  const normalizedTitle = normalizeIdentifier(title);
-  const normalizedModel = sourceModel ? normalizeIdentifier(sourceModel) : undefined;
-  const modelBonus = normalizedModel && normalizedTitle.includes(normalizedModel) ? 10 : 0;
+  const modelBonus =
+    source.model && normalizeIdentifier(title).includes(normalizeIdentifier(source.model))
+      ? 10
+      : 0;
 
   return sharedTokenCount + modelBonus;
 }
 
-function getMinimumCandidateScore(sourceTokens: Set<string>, sourceModel?: string): number {
-  return sourceModel ? 10 : Math.min(2, sourceTokens.size);
+function isPlausiblePrice(price: number, referencePrice: number | undefined): boolean {
+  if (!(price > 0)) {
+    return false;
+  }
+
+  if (!referencePrice || !(referencePrice > 0)) {
+    return true;
+  }
+
+  const ratio = price / referencePrice;
+  return ratio > MIN_PLAUSIBLE_PRICE_RATIO && ratio < MAX_PLAUSIBLE_PRICE_RATIO;
+}
+
+/** "5.0Ah" and "5Ah" are the same spec; retailers write both. */
+function normalizeTitleForTokens(title: string): string {
+  return title.toLowerCase().replace(/(\d)\.0+(?=[a-z]|\b)/g, "$1");
 }
 
 function getTitleTokens(title: string): Set<string> {
   return new Set(
-    title
-      .toLowerCase()
+    normalizeTitleForTokens(title)
       .replace(/[^a-z0-9]+/g, " ")
       .split(" ")
       .filter((token) => token.length >= 3),
+  );
+}
+
+/**
+ * Tokens that state a specification: anything with a digit ("m4", "14", "1tb", "18v",
+ * "16"). Four-digit years are excluded, since listings often omit "[2025]".
+ */
+function getSpecTokens(title: string): Set<string> {
+  return new Set(
+    normalizeTitleForTokens(title)
+      .replace(/[^a-z0-9]+/g, " ")
+      .split(" ")
+      .filter((token) => /\d/.test(token) && !/^(?:19|20)\d{2}$/.test(token)),
   );
 }
 
@@ -496,6 +617,30 @@ function uniqueValues(values: Array<string | undefined>): string[] {
 
 function buildBingSiteSearchUrl(host: string, query: string): string {
   return `https://www.bing.com/search?q=${encodeURIComponent(`site:${host} ${query}`)}`;
+}
+
+function isWebSearchUrl(value: string): boolean {
+  const hostname = new URL(value).hostname.replace(/^www\./, "");
+  return hostname.endsWith("bing.com") || hostname.endsWith("google.com");
+}
+
+async function resolveWithin<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  onTimeout: () => T,
+): Promise<T> {
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<T>((resolve) => {
+        timeout = setTimeout(() => resolve(onTimeout()), timeoutMs);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timeout);
+  }
 }
 
 function decodeHtmlEntities(value: string): string {
@@ -643,8 +788,13 @@ function absolutizeUrl(value: string | undefined, baseUrl: string): string | und
   }
 }
 
+/** Links that can't be a product page: account/cart/search, and brand or category listings. */
 function isLowValueHref(href: string): boolean {
-  return /\/(?:cart|checkout|account|login|search)(?:[/?#]|$)/i.test(new URL(href).pathname);
+  const pathname = new URL(href).pathname;
+  return (
+    /\/(?:cart|checkout|account|login|search)(?:[/?#]|$)/i.test(pathname) ||
+    /^\/(?:brands?|categor(?:y|ies))(?:\/|$)/i.test(pathname)
+  );
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

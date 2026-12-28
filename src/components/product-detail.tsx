@@ -14,7 +14,9 @@ import {
   ProductInsights,
   formatProductDisplayTime,
 } from "@/components/product-card";
+import { MarkProductNotificationsRead } from "@/components/mark-product-notifications-read";
 import { RetailerLogo } from "@/components/retailer-logo";
+import { UnavailableNotice } from "@/components/unavailable-badge";
 import { TargetPriceEditor } from "@/components/target-price-editor";
 import { getCompetitorsForSite } from "@/lib/competitor-prices";
 import { getBrandStyle } from "@/lib/brand-styles";
@@ -25,9 +27,12 @@ import { getSiteLabel } from "@/lib/sites/registry";
 
 export function ProductDetail({
   backHref = "/",
+  openedAt,
   product,
 }: {
   backHref?: string;
+  /** When the page was rendered; notifications created after it stay unread. */
+  openedAt?: string;
   product: DashboardProduct;
 }): React.JSX.Element {
   const brandStyle = getBrandStyle(product.site);
@@ -37,6 +42,7 @@ export function ProductDetail({
 
   return (
     <main className="mx-auto w-full max-w-[var(--size-shell)] px-4 py-6 sm:px-6 md:py-8 lg:px-8">
+      <MarkProductNotificationsRead openedAt={openedAt} productId={product.id} />
       <section className="relative z-50 py-2">
         <Link
           className="inline-flex w-fit cursor-pointer items-center gap-2 rounded-control border border-line bg-surface px-3 py-2 text-sm font-black text-ink no-underline shadow-tight transition hover:border-neutral-300 hover:bg-surface-solid focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-neutral-300"
@@ -76,6 +82,8 @@ export function ProductDetail({
               {formatProductDisplayTime(product.lastCheckedAt)}
             </p>
           </div>
+
+          <UnavailableNotice product={product} />
 
           <ProductInsights product={product} lookupValue={lookupValue} />
 
@@ -211,7 +219,9 @@ function CompetitorOfferCard({
       ? offer.title
       : offer?.status === "error"
         ? offer.error
-        : "Refresh this product to search this retailer.";
+        : offer?.status === "not-found"
+          ? "No matching product found at this retailer."
+          : "Refresh this product to search this retailer.";
 
   return (
     <div className="grid gap-3 rounded-card border border-line bg-surface-solid p-3">

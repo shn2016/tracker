@@ -30,6 +30,7 @@ export async function POST(request: Request): Promise<NextResponse> {
       site?: string;
       identifier?: string;
       targetPrice?: number;
+      replaceExisting?: boolean;
     };
     const site = parseSiteId(body.site);
     const product =
@@ -37,6 +38,7 @@ export async function POST(request: Request): Promise<NextResponse> {
         ? await getTrackerService().addProductByUrl({
             url: body.url,
             targetPrice: body.targetPrice,
+            replaceExisting: body.replaceExisting === true,
           })
         : await getTrackerService().addProductByIdentifier({
             site: site ?? failInvalidSite(),

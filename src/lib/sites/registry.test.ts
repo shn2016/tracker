@@ -138,6 +138,83 @@ describe("site registry", () => {
     });
   });
 
+  it("does not take a price from a collection page's product list", () => {
+    // Where a removed product can land: Shopify's meta lists *other* products.
+    const html = `
+      <html><body>
+        <h1>Laptops</h1>
+        <script>
+          var meta = {"products":[{"id":1,"variants":[{"price":149900,"name":"Some Other Laptop","sku":"999"}]}]};
+        </script>
+      </body></html>
+    `;
+
+    expect(() =>
+      parseProductPage(html, "https://www.jbhifi.com.au/products/removed-laptop"),
+    ).toThrow(/Could not find a product price/);
+  });
+
+  it("does not pick an arbitrary variant when JSON-LD offers disagree on price", () => {
+    const html = `
+      <html><head>
+        <script type="application/ld+json">
+          {"@type":"Product","name":"Phone Case","offers":[
+            {"@type":"Offer","price":"19.00","priceCurrency":"AUD"},
+            {"@type":"Offer","price":"29.00","priceCurrency":"AUD"}
+          ]}
+        </script>
+        <meta property="og:price:amount" content="29.00" />
+      </head><body><h1>Phone Case</h1></body></html>
+    `;
+
+    // The page's own price meta decides instead of whichever offer is listed first.
+    expect(parseProductPage(html, "https://www.jbhifi.com.au/products/phone-case").price).toBe(29);
+  });
+
+  it("reads superscript cents as cents, not dollars", () => {
+    const html = `<html><body><h1>Drill</h1><span data-locator="product-price">$37<sup>99</sup></span></body></html>`;
+    expect(parseProductPage(html, "https://www.bunnings.com.au/drill_p1").price).toBe(37.99);
+
+    const withDot = `<html><body><h1>Drill</h1><span data-locator="product-price">$37.<sup>99</sup></span></body></html>`;
+    expect(parseProductPage(withDot, "https://www.bunnings.com.au/drill_p1").price).toBe(37.99);
+  });
+
+  it("never records a $0 placeholder as the price", () => {
+    const html = `<html><body><h1>Drill</h1><span data-locator="product-price">$0.00</span></body></html>`;
+    expect(() => parseProductPage(html, "https://www.bunnings.com.au/drill_p1")).toThrow(
+      /Could not find a product price/,
+    );
+  });
+
+  it("falls back to structured data, not a looser selector, when the price element is ambiguous", () => {
+    const html = `
+      <html><head>
+        <script type="application/ld+json">
+          {"@type":"Product","name":"Drill","offers":{"@type":"Offer","price":"37.99"}}
+        </script>
+      </head><body>
+        <h1>Drill</h1>
+        <span data-locator="product-price">Was $45.99 Now $37.99</span>
+        <aside><span class="price">$9.95</span> Drill bit set</aside>
+      </body></html>`;
+
+    expect(parseProductPage(html, "https://www.bunnings.com.au/drill_p1").price).toBe(37.99);
+  });
+
+  it("prefers Chemist Warehouse's own price element over generic .price matches", () => {
+    const html = `
+      <html><body>
+        <h1>Swisse Mens Multivitamin 65+ 60 Tablets</h1>
+        <section class="related"><span class="price">$12.99</span></section>
+        <h2 class="display-l">$24.74</h2>
+      </body></html>`;
+
+    expect(
+      parseProductPage(html, "https://www.chemistwarehouse.com.au/buy/63126-swisse-mens-multivitamin-65-60-tablets")
+        .price,
+    ).toBe(24.74);
+  });
+
   it("rejects unsupported sites", () => {
     expect(() => getAdapterForUrl("https://example.com/product")).toThrow(/Unsupported site/);
   });

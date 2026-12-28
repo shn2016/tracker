@@ -1,10 +1,10 @@
 import { notFound } from "next/navigation";
 
 import { ProductDetail } from "@/components/product-detail";
+import { resolveProductBackHref } from "@/lib/return-path";
 import { getTrackerService } from "@/lib/runtime";
 import type { PageSearchParams } from "@/lib/search-params";
 import { getSearchParam } from "@/lib/search-params";
-import { getSiteBySlug } from "@/lib/sites/metadata";
 
 export const dynamic = "force-dynamic";
 
@@ -22,38 +22,12 @@ export default async function ProductPage({
     notFound();
   }
 
-  const requestedBackHref = normalizeBackHref(
-    getSafeInternalPath(getSearchParam(resolvedSearchParams, "from")),
+  const backHref = resolveProductBackHref(
+    getSearchParam(resolvedSearchParams, "from"),
+    product.site,
   );
-  const fallbackBackHref = `/?${new URLSearchParams({ site: product.site }).toString()}`;
 
-  return <ProductDetail backHref={requestedBackHref ?? fallbackBackHref} product={product} />;
-}
-
-function getSafeInternalPath(value: string | undefined): string | undefined {
-  if (!value || !value.startsWith("/") || value.startsWith("//")) {
-    return undefined;
-  }
-
-  return value;
-}
-
-function normalizeBackHref(value: string | undefined): string | undefined {
-  if (!value) {
-    return undefined;
-  }
-
-  const url = new URL(value, "http://tracker.local");
-  if (url.pathname === "/" && !url.search) {
-    return undefined;
-  }
-
-  const site = getSiteBySlug(url.pathname.replace(/^\//, ""));
-  if (!site) {
-    return value;
-  }
-
-  url.pathname = "/";
-  url.searchParams.set("site", site.id);
-  return `${url.pathname}${url.search}`;
+  return (
+    <ProductDetail backHref={backHref} openedAt={new Date().toISOString()} product={product} />
+  );
 }

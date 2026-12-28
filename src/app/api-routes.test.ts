@@ -66,6 +66,7 @@ describe("API routes", () => {
       product: createProduct("product-1"),
     });
     expect(service.addProductByUrl).toHaveBeenCalledWith({
+      replaceExisting: false,
       targetPrice: undefined,
       url: "https://www.jbhifi.com.au/products/test",
     });
@@ -90,6 +91,22 @@ describe("API routes", () => {
       site: "jb-hi-fi",
       identifier: "810882",
       targetPrice: undefined,
+    });
+  });
+
+  it("POST /api/products forwards an explicit replacement and target price", async () => {
+    const { POST } = await import("@/app/api/products/route");
+    const url = "https://www.jbhifi.com.au/products/test";
+    service.addProductByUrl.mockResolvedValueOnce(createProduct("product-1"));
+
+    const response = await POST(new Request("http://localhost/api/products", {
+      method: "POST",
+      body: JSON.stringify({ url, replaceExisting: true, targetPrice: 350 }),
+    }));
+
+    expect(response.status).toBe(201);
+    expect(service.addProductByUrl).toHaveBeenCalledExactlyOnceWith({
+      url, replaceExisting: true, targetPrice: 350,
     });
   });
 
