@@ -1,5 +1,5 @@
+import { loadSiteHeaderData, SiteHeader } from "@/components/site-header";
 import { TrackerView } from "@/components/tracker-view";
-import { countDueProducts } from "@/lib/due-products";
 import type { PageSearchParams } from "@/lib/search-params";
 import { getSearchParam } from "@/lib/search-params";
 import { getTrackerService } from "@/lib/runtime";
@@ -18,25 +18,15 @@ export default async function Home({
   const selectedSite = parseSiteId(getSearchParam(resolvedSearchParams, "site"));
   const sort = parseProductSort(getSearchParam(resolvedSearchParams, "sort"));
   const trackerService = getTrackerService();
-  const products = await trackerService.listDashboardProducts({
-    site: selectedSite,
-    query,
-    sort,
-  });
-  const notifications = await trackerService.listNotifications();
-  const dueSourceProducts = query || selectedSite
-    ? await trackerService.listDashboardProducts()
-    : products;
-  const dueCount = countDueProducts(dueSourceProducts);
+  const [products, header] = await Promise.all([
+    trackerService.listDashboardProducts({ site: selectedSite, query, sort }),
+    loadSiteHeaderData(trackerService),
+  ]);
 
   return (
-    <TrackerView
-      dueCount={dueCount}
-      notifications={notifications}
-      products={products}
-      query={query}
-      sort={sort}
-      selectedSite={selectedSite}
-    />
+    <>
+      <SiteHeader {...header} />
+      <TrackerView products={products} query={query} selectedSite={selectedSite} sort={sort} />
+    </>
   );
 }

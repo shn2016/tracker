@@ -30,14 +30,20 @@ describe("ProductCard", () => {
     expect(html).not.toContain("I/N");
   });
 
-  it("preserves the listing context in product detail links", () => {
+  it("links to the product page", () => {
+    const html = renderToStaticMarkup(<ProductCard product={createProduct()} />);
+
+    expect(html).toContain('href="/products/product-1"');
+  });
+
+  it("flags a product whose checks are paused", () => {
     const html = renderToStaticMarkup(
-      <ProductCard product={createProduct()} returnHref="/jb-hi-fi?q=tv&sort=price-asc" />,
+      <ProductCard
+        product={{ ...createProduct(), consecutiveFailures: 3, lastFailureKind: "unavailable" }}
+      />,
     );
 
-    expect(html).toContain(
-      'href="/products/product-1?from=%2Fjb-hi-fi%3Fq%3Dtv%26sort%3Dprice-asc"',
-    );
+    expect(html).toContain("No longer available");
   });
 
   it("explains when there is not enough history for a useful trend", () => {

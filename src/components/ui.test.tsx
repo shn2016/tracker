@@ -17,15 +17,15 @@ describe("ui primitives", () => {
     expect(html).toContain('type="submit"');
   });
 
-  it("renders distinct action button variants for URL and SKU tracking", () => {
+  it("renders the URL tracking action apart from secondary buttons", () => {
     const urlHtml = renderToStaticMarkup(<Button variant="url">Track URL</Button>);
-    const skuHtml = renderToStaticMarkup(<Button variant="sku">Track SKU</Button>);
+    const secondaryHtml = renderToStaticMarkup(<Button>Check due</Button>);
 
     expect(urlHtml).toContain("bg-accent");
     expect(urlHtml).toContain("hover:bg-accent-strong");
     expect(urlHtml).not.toContain("from-accent");
-    expect(skuHtml).toContain("bg-ink");
-    expect(skuHtml).not.toBe(urlHtml);
+    expect(secondaryHtml).toContain("bg-surface-solid");
+    expect(secondaryHtml).not.toContain("bg-accent");
   });
 
   it("renders text fields with labels, icons, and focus styles", () => {

@@ -26,25 +26,19 @@ export async function POST(request: Request): Promise<NextResponse> {
 
   try {
     const body = (await request.json()) as {
-      url?: string;
-      site?: string;
-      identifier?: string;
+      url?: unknown;
       targetPrice?: number;
       replaceExisting?: boolean;
     };
-    const site = parseSiteId(body.site);
-    const product =
-      body.url !== undefined
-        ? await getTrackerService().addProductByUrl({
-            url: body.url,
-            targetPrice: body.targetPrice,
-            replaceExisting: body.replaceExisting === true,
-          })
-        : await getTrackerService().addProductByIdentifier({
-            site: site ?? failInvalidSite(),
-            identifier: body.identifier ?? "",
-            targetPrice: body.targetPrice,
-          });
+    if (typeof body.url !== "string" || !body.url.trim()) {
+      throw new Error("Provide the product URL to track.");
+    }
+
+    const product = await getTrackerService().addProductByUrl({
+      url: body.url,
+      targetPrice: body.targetPrice,
+      replaceExisting: body.replaceExisting === true,
+    });
 
     return NextResponse.json({ product }, { status: 201 });
   } catch (error) {
@@ -53,8 +47,4 @@ export async function POST(request: Request): Promise<NextResponse> {
       { status: 400 },
     );
   }
-}
-
-function failInvalidSite(): never {
-  throw new Error("Choose a supported retailer.");
 }

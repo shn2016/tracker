@@ -5,25 +5,21 @@ import Link from "next/link";
 
 import { ProductListActions } from "@/components/product-actions";
 import { RetailerLogo } from "@/components/retailer-logo";
-import { UnavailableBadge } from "@/components/unavailable-badge";
+import { CheckStatusBadge } from "@/components/check-status";
 import { getBrandStyle } from "@/lib/brand-styles";
-import type { DashboardProduct, PriceHistory } from "@/lib/domain";
+import { isProductCheckPaused, type DashboardProduct, type PriceHistory } from "@/lib/domain";
 import { formatCurrency } from "@/lib/money";
 import { getProductLookupLabel, getProductLookupValue } from "@/lib/product-identifiers";
 import { formatBriefRelativeTime } from "@/lib/relative-time";
 
 export function ProductCard({
   product,
-  returnHref,
 }: {
   product: DashboardProduct;
-  returnHref?: string;
 }): React.JSX.Element {
   const brandStyle = getBrandStyle(product.site);
   const lookupValue = getProductLookupValue(product);
-  const productHref = returnHref
-    ? `/products/${product.id}?${new URLSearchParams({ from: returnHref }).toString()}`
-    : `/products/${product.id}`;
+  const productHref = `/products/${product.id}`;
 
   return (
     <article
@@ -59,7 +55,7 @@ export function ProductCard({
             <div className="flex min-w-0 items-center justify-between gap-3">
               <div className="flex min-w-0 items-center gap-1.5">
                 <RetailerLogo site={product.site} />
-                <UnavailableBadge product={product} />
+                <CheckStatusBadge product={product} />
                 <span
                   className="inline-flex h-6 min-w-0 max-w-[5.5rem] items-center rounded-pill border border-line bg-surface-solid px-2 text-[0.7rem] font-black leading-none text-muted transition group-hover:bg-neutral-50 sm:h-7 sm:max-w-[12rem] sm:px-2.5 sm:text-xs"
                   title={`${getProductLookupLabel(product)} ${lookupValue ?? "Missing"}`}
@@ -117,7 +113,12 @@ export function ProductInsights({
     <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
       <Insight label="Current" value={formatCurrency(product.currentPrice, product.currency)} />
       <Insight label="Lowest" value={formatCurrency(product.lowestPrice, product.currency)} />
-      <Insight label="Next check" value={formatBriefRelativeTime(product.nextCheckAt)} />
+      <Insight
+        label="Next check"
+        value={
+          isProductCheckPaused(product) ? "Paused" : formatBriefRelativeTime(product.nextCheckAt)
+        }
+      />
       <Insight label={getProductLookupLabel(product)} value={lookupValue ?? "Missing"} />
       <Insight label="Check date" value={formatProductDisplayTime(product.lastCheckedAt)} />
     </div>

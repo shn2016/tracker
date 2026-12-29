@@ -5,10 +5,8 @@ import { ProductTable } from "@/components/product-table";
 import type { DashboardProduct } from "@/lib/domain";
 
 describe("ProductTable", () => {
-  it("renders a dense desktop table with contextual detail links", () => {
-    const html = renderToStaticMarkup(
-      <ProductTable products={[createProduct()]} returnHref="/?site=jb-hi-fi" />,
-    );
+  it("renders a dense desktop table with detail links", () => {
+    const html = renderToStaticMarkup(<ProductTable products={[createProduct()]} />);
 
     expect(html).toContain("<table");
     expect(html).toContain("Identifier");
@@ -18,38 +16,36 @@ describe("ProductTable", () => {
     expect(html).toContain('aria-label="Open product"');
     expect(html).toContain('aria-label="Refresh price"');
     expect(html).toContain('aria-label="Delete product"');
-    expect(html).toContain("%2F%3Fsite%3Djb-hi-fi");
+    expect(html).toContain('href="/products/product-1"');
     expect(html).not.toContain('aria-haspopup="menu"');
     expect(html).not.toContain('title="https://www.jbhifi.com.au/products/test"');
   });
 
-  it.each([[undefined, false], [4, false], [5, true]] as const)(
-    "renders the unavailable badge for failure count %s when expected",
-    (consecutiveFailures, unavailable) => {
-      const product = { ...createProduct(), consecutiveFailures };
+  it.each([
+    [undefined, undefined, undefined],
+    [1, "error", "Check failed"],
+    [3, "error", "Unable to check"],
+    [3, "unavailable", "No longer available"],
+  ] as const)(
+    "shows the check status for %s failures of kind %s",
+    (consecutiveFailures, lastFailureKind, label) => {
+      const product = { ...createProduct(), consecutiveFailures, lastFailureKind };
       const html = renderToStaticMarkup(<ProductTable products={[product]} />);
 
-      expect(html.includes("Unavailable")).toBe(unavailable);
+      if (label) {
+        expect(html).toContain(label);
+      } else {
+        expect(html).not.toContain("data-check-status");
+      }
     },
   );
 
   it("uses retailer-specific identifier labels when provided", () => {
     const html = renderToStaticMarkup(
-      <ProductTable
-        identifierLabel="SKU"
-        products={[createProduct()]}
-        returnHref="/?site=jb-hi-fi"
-      />,
+      <ProductTable identifierLabel="SKU" products={[createProduct()]} />,
     );
 
     expect(html).toContain("SKU");
-  });
-
-  it("does not add an empty return context", () => {
-    const html = renderToStaticMarkup(<ProductTable products={[createProduct()]} />);
-
-    expect(html).toContain('href="/products/product-1"');
-    expect(html).not.toContain("from=%2F");
   });
 });
 

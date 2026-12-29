@@ -1,19 +1,19 @@
-import { JsonFileTrackerStore } from "@/lib/local-store";
+import { getPool } from "@/lib/db/pool";
+import { PostgresTrackerRepository } from "@/lib/repository/postgres";
+import type { TrackerRepository } from "@/lib/repository/types";
 import { PriceTrackerService } from "@/lib/tracker-service";
 
-let store: JsonFileTrackerStore | undefined;
+let repository: TrackerRepository | undefined;
 
-export function getTrackerStore(): JsonFileTrackerStore {
-  if (!store) {
-    store = new JsonFileTrackerStore();
-    // Logged once per process, so it's easy to confirm the web app and the
-    // check-prices script use the same file.
-    console.info(`[tracker] Data file: ${store.path}`);
-  }
-
-  return store;
+/**
+ * The process-wide repository. It must be a singleton: the service shares in-flight
+ * refreshes per repository instance.
+ */
+export function getTrackerRepository(): TrackerRepository {
+  repository ??= new PostgresTrackerRepository(getPool());
+  return repository;
 }
 
 export function getTrackerService(): PriceTrackerService {
-  return new PriceTrackerService(getTrackerStore());
+  return new PriceTrackerService(getTrackerRepository());
 }

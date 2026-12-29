@@ -1,8 +1,9 @@
 /* eslint-disable @next/next/no-img-element */
 import clsx from "clsx";
-import { ArrowLeft, ExternalLink } from "lucide-react";
-import Link from "next/link";
+import { ExternalLink } from "lucide-react";
 
+import { Breadcrumbs } from "@/components/breadcrumbs";
+import { CheckStatusNotice } from "@/components/check-status";
 import {
   CompetitorRefreshAction,
   ProductDeleteAction,
@@ -14,48 +15,37 @@ import {
   ProductInsights,
   formatProductDisplayTime,
 } from "@/components/product-card";
-import { MarkProductNotificationsRead } from "@/components/mark-product-notifications-read";
 import { RetailerLogo } from "@/components/retailer-logo";
-import { UnavailableNotice } from "@/components/unavailable-badge";
 import { TargetPriceEditor } from "@/components/target-price-editor";
 import { getCompetitorsForSite } from "@/lib/competitor-prices";
 import { getBrandStyle } from "@/lib/brand-styles";
-import type { CompetitorOffer, DashboardProduct } from "@/lib/domain";
+import type { CompetitorOffer, DashboardProduct, ProductDetailData } from "@/lib/domain";
 import { formatCurrency } from "@/lib/money";
 import { getProductLookupLabel, getProductLookupValue } from "@/lib/product-identifiers";
+import { buildProductSearchHref } from "@/lib/product-search-url";
 import { getSiteLabel } from "@/lib/sites/registry";
 
-export function ProductDetail({
-  backHref = "/",
-  openedAt,
-  product,
-}: {
-  backHref?: string;
-  /** When the page was rendered; notifications created after it stay unread. */
-  openedAt?: string;
-  product: DashboardProduct;
-}): React.JSX.Element {
+export function ProductDetail({ product }: { product: ProductDetailData }): React.JSX.Element {
   const brandStyle = getBrandStyle(product.site);
   const lookupValue = getProductLookupValue(product);
   const lookupLabel = getProductLookupLabel(product);
   const latestHistory = product.history.slice(-6).reverse();
+  const retailerLabel = getSiteLabel(product.site);
+  const retailerHref = buildProductSearchHref({ basePath: "/", site: product.site });
 
   return (
     <main className="mx-auto w-full max-w-[var(--size-shell)] px-4 py-6 sm:px-6 md:py-8 lg:px-8">
-      <MarkProductNotificationsRead openedAt={openedAt} productId={product.id} />
-      <section className="relative z-50 py-2">
-        <Link
-          className="inline-flex w-fit cursor-pointer items-center gap-2 rounded-control border border-line bg-surface px-3 py-2 text-sm font-black text-ink no-underline shadow-tight transition hover:border-neutral-300 hover:bg-surface-solid focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-neutral-300"
-          href={backHref}
-        >
-          <ArrowLeft aria-hidden="true" size={16} />
-          Back
-        </Link>
-      </section>
+      <Breadcrumbs
+        items={[
+          { label: "Home", href: "/" },
+          { label: retailerLabel, href: retailerHref },
+          { label: product.title },
+        ]}
+      />
 
       <section
         className={clsx(
-          "mt-5 grid gap-5 rounded-card border border-line bg-surface p-4 shadow-soft ring-1 ring-neutral-300/60 backdrop-blur sm:grid-cols-[220px_minmax(0,1fr)] md:p-5",
+          "mt-4 grid gap-5 rounded-card border border-line bg-surface p-4 shadow-soft ring-1 ring-neutral-300/60 backdrop-blur sm:grid-cols-[220px_minmax(0,1fr)] md:p-5",
           brandStyle.cardClassName,
         )}
       >
@@ -83,7 +73,7 @@ export function ProductDetail({
             </p>
           </div>
 
-          <UnavailableNotice product={product} />
+          <CheckStatusNotice product={product} recentFailures={product.recentCheckFailures} />
 
           <ProductInsights product={product} lookupValue={lookupValue} />
 
@@ -109,8 +99,8 @@ export function ProductDetail({
               confirmMode="modal"
               productId={product.id}
               productTitle={product.title}
-              retailerLabel={getSiteLabel(product.site)}
-              returnTo={backHref}
+              retailerLabel={retailerLabel}
+              returnTo={retailerHref}
             />
           </div>
         </div>

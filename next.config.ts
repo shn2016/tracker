@@ -2,6 +2,9 @@ import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
   reactStrictMode: true,
+  // The Docker image runs the self-contained server in .next/standalone. Local builds
+  // keep the regular output so `npm start` (next start) works.
+  output: process.env.TRACKER_STANDALONE_BUILD ? "standalone" : undefined,
   async redirects() {
     return [
       {

@@ -1,0 +1,14 @@
+.git
+.next
+.opencode
+node_modules
+coverage
+review-screenshots
+data/*.local.json
+.env*
+!.env.example
+tsconfig.tsbuildinfo
+Dockerfile
+.dockerignore
+docker-compose.yml
+.DS_Store

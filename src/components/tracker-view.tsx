@@ -1,73 +1,44 @@
 import Link from "next/link";
 
 import { AddProductForm } from "@/components/add-product-form";
-import { CheckDueProductsButton } from "@/components/check-due-products-button";
-import { NotificationPanel } from "@/components/notification-panel";
 import { ProductCard } from "@/components/product-card";
 import { ProductSearch } from "@/components/product-search";
 import { ProductTable } from "@/components/product-table";
 import type { DashboardProduct, SiteId } from "@/lib/domain";
 import { DEFAULT_PRODUCT_SORT, type ProductSort } from "@/lib/product-sort";
-import { buildProductSearchHref } from "@/lib/product-search-url";
 import { getSiteMetadata } from "@/lib/sites/metadata";
-import type { NotificationListItem } from "@/lib/tracker-service";
 
 export function TrackerView({
   products,
-  activeSite,
-  dueCount,
-  notifications,
   selectedSite,
   query,
   sort,
 }: {
   products: DashboardProduct[];
-  activeSite?: SiteId;
-  dueCount: number;
-  notifications: NotificationListItem[];
   selectedSite?: SiteId;
   query?: string;
   sort: ProductSort;
 }): React.JSX.Element {
-  const activeMetadata = activeSite ? getSiteMetadata(activeSite) : undefined;
-  const title = activeMetadata ? activeMetadata.label : "Price Tracker";
-  const identifierLabel = selectedSite ? getSiteMetadata(selectedSite).identifierLabel : "Identifier";
-  const unreadNotificationCount = notifications.filter((notification) => !notification.readAt).length;
-  const clearHref = activeMetadata ? `/${activeMetadata.slug}` : "/";
+  const selectedMetadata = selectedSite ? getSiteMetadata(selectedSite) : undefined;
+  const title = selectedMetadata?.label ?? "All products";
+  const identifierLabel = selectedMetadata?.identifierLabel ?? "Identifier";
   const hasFilters = Boolean(query || selectedSite || sort !== DEFAULT_PRODUCT_SORT);
-  const listHref = buildProductSearchHref({
-    basePath: activeMetadata ? `/${activeMetadata.slug}` : "/",
-    query,
-    site: activeMetadata ? undefined : selectedSite,
-    sort,
-  });
-  // Always pass the list, including "/" for the unfiltered home page; without it the
-  // product page can't tell "came from home" apart from a direct link.
-  const productReturnHref = listHref;
 
   return (
     <main className="mx-auto w-full max-w-[var(--size-shell)] px-4 py-4 sm:px-6 md:py-7 lg:px-8">
       <section className="relative z-50 grid gap-3 py-1 md:grid-cols-[minmax(0,1fr)_auto] md:items-end">
         <div className="min-w-0">
           <p className="m-0 mb-1.5 text-xs font-black uppercase text-accent-strong">
-            {activeMetadata
-              ? "SKU-first tracking"
-              : "URL-first price tracking"}
+            URL-first price tracking
           </p>
           <h1 className="m-0 text-[1.55rem] leading-none font-black text-ink sm:text-[clamp(2.2rem,5vw,4.4rem)]">
             {title}
           </h1>
         </div>
-        <div className="grid justify-items-start gap-2 md:justify-items-end">
-          <div className="flex flex-wrap justify-start gap-2 md:justify-end" aria-label="Tracker summary">
-            <CheckDueProductsButton dueCount={dueCount} />
-            <span className="inline-flex min-h-10 items-center rounded-pill border border-line bg-surface px-3 text-xs font-extrabold leading-none text-muted shadow-tight backdrop-blur">
-              {products.length} shown
-            </span>
-            <span className="inline-flex min-h-10 items-center rounded-pill border border-line bg-surface px-3 text-xs font-extrabold leading-none text-muted shadow-tight backdrop-blur">
-              {unreadNotificationCount} unread
-            </span>
-          </div>
+        <div className="flex flex-wrap justify-start gap-2 md:justify-end" aria-label="Tracker summary">
+          <span className="inline-flex min-h-10 items-center rounded-pill border border-line bg-surface px-3 text-xs font-extrabold leading-none text-muted shadow-tight backdrop-blur">
+            {products.length} shown
+          </span>
         </div>
       </section>
 
@@ -83,19 +54,11 @@ export function TrackerView({
             <span className="hidden text-xs font-black text-muted group-open:inline">Close</span>
           </summary>
           <div className="hidden pt-4 group-open:block">
-            <AddProductForm
-              activeSite={activeSite}
-              key={activeSite ?? "all"}
-              selectedSite={selectedSite}
-            />
+            <AddProductForm key={selectedSite ?? "all"} selectedSite={selectedSite} />
           </div>
         </details>
         <div className="hidden md:block">
-          <AddProductForm
-            activeSite={activeSite}
-            key={activeSite ?? "all"}
-            selectedSite={selectedSite}
-          />
+          <AddProductForm key={selectedSite ?? "all"} selectedSite={selectedSite} />
         </div>
       </section>
 
@@ -104,8 +67,7 @@ export function TrackerView({
         aria-label="Search tracked products"
       >
         <ProductSearch
-          activeSite={activeSite}
-          key={`${activeSite ?? "all"}:${selectedSite ?? "all"}:${query ?? ""}:${sort}`}
+          key={`${selectedSite ?? "all"}:${query ?? ""}:${sort}`}
           query={query}
           showReset={products.length > 0}
           selectedSite={selectedSite}
@@ -113,21 +75,15 @@ export function TrackerView({
         />
       </section>
 
-      <NotificationPanel notifications={notifications} />
-
       <section className="relative pt-5" aria-label="Tracked products">
         {products.length ? (
           <>
             <div className="grid gap-4 lg:gap-5 xl:hidden">
               {products.map((product) => (
-                <ProductCard key={product.id} product={product} returnHref={productReturnHref} />
+                <ProductCard key={product.id} product={product} />
               ))}
             </div>
-            <ProductTable
-              identifierLabel={identifierLabel}
-              products={products}
-              returnHref={productReturnHref}
-            />
+            <ProductTable identifierLabel={identifierLabel} products={products} />
           </>
         ) : (
           <div className="rounded-card border border-dashed border-line bg-surface p-8 text-center shadow-tight md:p-10">
@@ -137,11 +93,11 @@ export function TrackerView({
             <p className="m-0 text-sm font-semibold text-muted">
               {query
                 ? "Adjust the filters or jump straight back to the full tracked list."
-                : "Start with a URL or retailer identifier to build your local watchlist."}
+                : "Paste a product URL above to start your watchlist."}
             </p>
             <div className="mt-5 flex flex-wrap justify-center gap-2">
               {hasFilters ? (
-                <Link className={emptyStateButtonClassName} href={clearHref}>
+                <Link className={emptyStateButtonClassName} href="/">
                   Clear search
                 </Link>
               ) : null}

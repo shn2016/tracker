@@ -11,7 +11,11 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "check": "npm run lint && npm run typecheck && npm run test",
-    "check-prices": "tsx src/scripts/check-prices.ts"
+    "check-prices": "tsx src/scripts/check-prices.ts",
+    "db:up": "docker compose up -d --wait db",
+    "db:migrate": "tsx src/scripts/db-migrate.ts",
+    "db:import": "tsx src/scripts/db-import.ts",
+    "test:db": "TEST_DATABASE_URL=${TEST_DATABASE_URL:-postgres://tracker:tracker@localhost:54340/tracker_test} vitest run"
   },
   "keywords": [
     "price-tracker",
@@ -27,6 +31,7 @@
     "clsx": "^2.1.1",
     "lucide-react": "^1.12.0",
     "next": "^16.2.4",
+    "pg": "^8.23.1",
     "postcss": "^8.5.12",
     "react": "^19.2.5",
     "react-dom": "^19.2.5",
@@ -34,11 +39,15 @@
     "zod": "^4.3.6"
   },
   "devDependencies": {
+    "@testing-library/dom": "^10.4.2",
+    "@testing-library/react": "^16.3.3",
     "@types/node": "^25.6.0",
+    "@types/pg": "^8.23.1",
     "@types/react": "^19.2.14",
     "@types/react-dom": "^19.2.3",
     "eslint": "^9.39.4",
     "eslint-config-next": "^16.2.4",
+    "jsdom": "^31.3.0",
     "tsx": "^4.21.0",
     "typescript": "^6.0.3",
     "vitest": "^4.1.5"

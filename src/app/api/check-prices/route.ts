@@ -15,6 +15,7 @@ export async function POST(request: Request): Promise<NextResponse> {
   return NextResponse.json({
     checked: result.checked,
     failed: result.failed,
+    skipped: result.skipped,
     succeeded: result.succeeded,
   });
 }

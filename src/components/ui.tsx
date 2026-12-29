@@ -4,7 +4,7 @@ import type { ComponentPropsWithoutRef, ReactNode } from "react";
 const focusRing =
   "focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-accent/15";
 
-type ButtonVariant = "primary" | "secondary" | "sku" | "url";
+type ButtonVariant = "primary" | "secondary" | "url";
 
 export type ButtonProps = ComponentPropsWithoutRef<"button"> & {
   icon?: ReactNode;
@@ -41,10 +41,6 @@ function getButtonVariantClassName(variant: ButtonVariant): string {
 
   if (variant === "url") {
     return "border border-accent bg-accent text-white shadow-tight hover:bg-accent-strong hover:shadow-soft";
-  }
-
-  if (variant === "sku") {
-    return "border border-ink bg-ink text-white shadow-[0_14px_28px_rgb(23_32_29_/_18%)] hover:bg-ink-soft hover:shadow-[0_18px_34px_rgb(23_32_29_/_24%)]";
   }
 
   return "border border-line bg-surface-solid text-ink hover:border-accent hover:bg-surface-muted hover:text-accent-strong";

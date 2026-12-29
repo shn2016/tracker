@@ -1,30 +1,45 @@
 import { z } from "zod";
 
 import {
-  type CheckCadence,
+  addHours,
+  getCadenceHours,
+  getFailureBackoffHours,
+  NEW_PRODUCT_CHECK_HOURS,
+} from "@/lib/check-schedule";
+import { lookupCompetitorOffers } from "@/lib/competitor-prices";
+import {
+  isProductCheckPaused,
+  type CheckFailure,
+  type CheckSource,
   type CompetitorOffer,
   type DashboardProduct,
   type NotificationEvent,
-  type PriceHistory,
   type Product,
+  type ProductDetailData,
   type SiteId,
 } from "@/lib/domain";
-import { lookupCompetitorOffers } from "@/lib/competitor-prices";
 import { isProductDue } from "@/lib/due-products";
-import { type FetchHtml, fetchProductHtml } from "@/lib/fetch-html";
-import type { TrackerStore } from "@/lib/local-store";
-import { formatCurrency, roundPrice } from "@/lib/money";
 import {
-  cleanIdentifier,
-  getProductLookupValue,
-  productMatchesQuery,
-} from "@/lib/product-identifiers";
+  classifyCheckFailure,
+  getErrorMessage,
+  ProductNotFoundError,
+  ProductUnavailableError,
+} from "@/lib/errors";
+import { type FetchHtml, fetchProductHtml } from "@/lib/fetch-html";
+import { roundPrice } from "@/lib/money";
+import { applyPriceCheck, createHistory, createNotification } from "@/lib/price-check";
+import { productMatchesQuery } from "@/lib/product-identifiers";
+import {
+  getIdentityKey,
+  hasSimilarProductTitle,
+  isSameTrackedProduct,
+} from "@/lib/product-matching";
 import {
   compareDashboardProducts,
   DEFAULT_PRODUCT_SORT,
   type ProductSort,
 } from "@/lib/product-sort";
-import { resolveProductUrlByIdentifier } from "@/lib/site-resolver";
+import type { TrackerRepository } from "@/lib/repository/types";
 import { parseProductPage } from "@/lib/sites/registry";
 import { canonicalizeProductUrl } from "@/lib/url";
 import { assertSafeRetailerProductUrl } from "@/lib/url-safety";
@@ -40,26 +55,23 @@ const addProductSchema = z.object({
   replaceExisting: z.boolean().optional(),
 });
 
-const addProductByIdentifierSchema = z.object({
-  site: z.enum(["bunnings", "jb-hi-fi", "chemist-warehouse"]),
-  identifier: z.string().trim().min(1),
-  targetPrice: z.number().positive().optional(),
-});
-
 export type AddProductInput = z.infer<typeof addProductSchema>;
-export type AddProductByIdentifierInput = z.infer<typeof addProductByIdentifierSchema>;
 
-export type RefreshSource = "manual" | "scheduled";
+export type RefreshSource = CheckSource;
 
 export type RefreshDueProductsResult = {
   checked: number;
   failed: Array<{
     error: string;
     nextCheckAt?: string;
+    /** This failure paused the product: "Check due" skips it from now on. */
+    paused: boolean;
     productId: string;
     title: string;
     url: string;
   }>;
+  /** Products that were due but are paused after repeated failures, so not checked. */
+  skipped: number;
   succeeded: Product[];
 };
 
@@ -75,13 +87,13 @@ export type NotificationListItem = NotificationEvent & {
   productTitle: string;
 };
 
-const NEW_PRODUCT_CHECK_HOURS = 6;
-const STABLE_PRODUCT_CHECK_HOURS = 24;
-const WATCHED_PRODUCT_CHECK_HOURS = 6;
-const STABLE_AFTER_CHECKS = 4;
-// Failed scheduled checks retry after 1h, 2h, 4h, ... up to once a day.
-const FAILED_REFRESH_BACKOFF_HOURS = 1;
-const MAX_FAILED_REFRESH_BACKOFF_HOURS = 24;
+export type NotificationSummary = {
+  /** Newest first, capped at the requested limit. */
+  items: NotificationListItem[];
+  /** All unread notifications, including any beyond the limit. */
+  unreadCount: number;
+};
+
 // Spread successful checks by ±10% so products added together stop coming due together.
 const CHECK_JITTER_RATIO = 0.1;
 // Competitor prices move slowly; scheduled checks look them up at most once a day.
@@ -92,8 +104,12 @@ const DEFAULT_COMPETITOR_LOOKUP_TIMEOUT_MS = 10_000;
 // A scheduled check that sees the price jump to 5x or fall to a fifth is held back:
 // that is far more often a parsing problem than a real price. A manual refresh accepts it.
 const SUSPICIOUS_PRICE_CHANGE_RATIO = 5;
-// Batch checks: at most this many retailers at once, one request at a time per retailer.
+// Batch checks: retailers in parallel, one request at a time per retailer.
 const DEFAULT_SAME_HOST_DELAY_MS = 1_000;
+const RECENT_CHECK_FAILURES_LIMIT = 5;
+export const DEFAULT_NOTIFICATION_LIMIT = 20;
+// Adds take this lock so two requests adding the same new product can't both insert it.
+const ADD_PRODUCT_LOCK = "tracker:add-product";
 
 export type PriceTrackerServiceOptions = {
   /** Random source for schedule jitter (injectable for tests). */
@@ -107,7 +123,7 @@ export class PriceTrackerService {
   private readonly sameHostDelayMs: number;
 
   constructor(
-    private readonly store: TrackerStore,
+    private readonly repository: TrackerRepository,
     private readonly fetchHtml: FetchHtml = fetchProductHtml,
     private readonly now: () => Date = () => new Date(),
     private readonly competitorLookupTimeoutMs = DEFAULT_COMPETITOR_LOOKUP_TIMEOUT_MS,
@@ -123,44 +139,66 @@ export class PriceTrackerService {
   }
 
   async listDashboardProducts(filter: ProductListFilter = {}): Promise<DashboardProduct[]> {
-    const data = await this.store.read();
-    const sort = filter.sort ?? DEFAULT_PRODUCT_SORT;
+    const products = (await this.repository.listProducts({ site: filter.site })).filter(
+      (product) => productMatchesQuery(product, filter.query),
+    );
 
-    return data.products
-      .filter((product) => !filter.site || product.site === filter.site)
-      .filter((product) => productMatchesQuery(product, filter.query))
-      .map((product) => {
-        const history = data.priceHistory
-          .filter((entry) => entry.productId === product.id)
-          .sort((a, b) => a.checkedAt.localeCompare(b.checkedAt));
-        const lowestPrice = history.reduce(
+    return (await this.toDashboardProducts(products)).sort(
+      compareDashboardProducts(filter.sort ?? DEFAULT_PRODUCT_SORT),
+    );
+  }
+
+  async getProductDetail(productId: string): Promise<ProductDetailData | undefined> {
+    const product = await this.repository.getProduct(productId);
+    if (!product) {
+      return undefined;
+    }
+
+    const [[dashboardProduct], recentCheckFailures] = await Promise.all([
+      this.toDashboardProducts([product]),
+      this.repository.listCheckFailures(productId, RECENT_CHECK_FAILURES_LIMIT),
+    ]);
+
+    return { ...dashboardProduct, recentCheckFailures };
+  }
+
+  private async toDashboardProducts(products: Product[]): Promise<DashboardProduct[]> {
+    if (!products.length) {
+      return [];
+    }
+
+    const [history, unreadCounts] = await Promise.all([
+      this.repository.listPriceHistory(products.map((product) => product.id)),
+      this.repository.countUnreadNotificationsByProduct(),
+    ]);
+    const historyByProduct = groupBy(history, (entry) => entry.productId);
+
+    return products.map((product) => {
+      const productHistory = historyByProduct.get(product.id) ?? [];
+      return {
+        ...product,
+        history: productHistory,
+        lowestPrice: productHistory.reduce(
           (lowest, entry) => Math.min(lowest, entry.price),
           product.currentPrice,
-        );
-        const notificationCount = data.notifications.filter(
-          (entry) => entry.productId === product.id && !entry.readAt,
-        ).length;
-
-        return {
-          ...product,
-          history,
-          lowestPrice,
-          notificationCount,
-        };
-      })
-      .sort(compareDashboardProducts(sort));
+        ),
+        notificationCount: unreadCounts.get(product.id) ?? 0,
+      };
+    });
   }
 
-  async getDashboardProduct(productId: string): Promise<DashboardProduct | undefined> {
-    return (await this.listDashboardProducts()).find((product) => product.id === productId);
-  }
+  async getNotificationSummary(
+    limit: number = DEFAULT_NOTIFICATION_LIMIT,
+  ): Promise<NotificationSummary> {
+    const [notifications, unreadCounts, products] = await Promise.all([
+      this.repository.listNotifications(limit),
+      this.repository.countUnreadNotificationsByProduct(),
+      this.repository.listProducts(),
+    ]);
+    const productsById = new Map(products.map((product) => [product.id, product]));
 
-  async listNotifications(): Promise<NotificationListItem[]> {
-    const data = await this.store.read();
-    const productsById = new Map(data.products.map((product) => [product.id, product]));
-
-    return data.notifications
-      .map((notification) => {
+    return {
+      items: notifications.map((notification) => {
         const product = productsById.get(notification.productId);
         return {
           ...notification,
@@ -168,8 +206,9 @@ export class PriceTrackerService {
           productSite: product?.site,
           productTitle: product?.title ?? "Deleted product",
         };
-      })
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      }),
+      unreadCount: Array.from(unreadCounts.values()).reduce((total, count) => total + count, 0),
+    };
   }
 
   async addProductByUrl(input: AddProductInput): Promise<Product> {
@@ -188,20 +227,20 @@ export class PriceTrackerService {
       title: parsed.title,
     });
 
-    return this.store.update((data) => {
-      const parsedIdentityKey = getIdentityKey({
-        site: parsed.site,
-        sku: parsed.sku,
-        productId: parsed.productId,
-      });
-      let existing =
-        data.products.find((product) => product.url === url) ??
-        data.products.find(
+    return this.repository.transaction(async (repository) => {
+      await repository.lock(ADD_PRODUCT_LOCK);
+
+      const siteProducts = await repository.listProducts({ site: parsed.site });
+      const parsedIdentityKey = getIdentityKey(parsed);
+      const match =
+        siteProducts.find((product) => product.url === url) ??
+        siteProducts.find(
           (product) =>
             parsedIdentityKey !== undefined &&
             getIdentityKey(product) === parsedIdentityKey &&
             hasSimilarProductTitle(product.title, parsed.title),
         );
+      const existing = match && (await repository.getProduct(match.id, { forUpdate: true }));
 
       // Same URL, different product: the retailer renamed or replaced it. Updating the
       // tracked product in place would mix two products' prices into one history and fire
@@ -216,30 +255,20 @@ export class PriceTrackerService {
         }
 
         replacedProductId = existing.id;
-        data.products = data.products.filter((product) => product.id !== replacedProductId);
-        data.priceHistory = data.priceHistory.filter((entry) => entry.productId !== replacedProductId);
-        data.notifications = data.notifications.filter(
-          (entry) => entry.productId !== replacedProductId,
-        );
-        existing = undefined;
-      }
-
-      if (existing) {
+        await repository.deleteProduct(existing.id);
+      } else if (existing) {
         existing.title = parsed.title;
         existing.url = url;
         existing.imageUrl = parsed.imageUrl;
         existing.sku = parsed.sku;
         existing.productId = parsed.productId;
-        existing.currency = parsed.currency;
         existing.targetPrice = parsedInput.targetPrice ?? existing.targetPrice;
-        existing.competitorCheckedAt = competitorOffers.length
-          ? checkedAt
-          : existing.competitorCheckedAt;
-        existing.competitorOffers = competitorOffers.length
-          ? competitorOffers
-          : existing.competitorOffers;
-        applyPriceCheck({
-          data,
+        if (competitorOffers.length) {
+          existing.competitorCheckedAt = checkedAt;
+          existing.competitorOffers = competitorOffers;
+        }
+
+        const records = applyPriceCheck({
           product: existing,
           price: parsed.price,
           currency: parsed.currency,
@@ -247,11 +276,11 @@ export class PriceTrackerService {
           source: "manual",
           cadenceHours: (hours) => this.jitteredHours(hours),
         });
-
+        await saveCheckedProduct(repository, existing, records);
         return existing;
       }
 
-      const product: Product = {
+      const product: Product = withoutUndefined({
         // A replacement keeps the id so existing links to the product page still work.
         id: replacedProductId ?? crypto.randomUUID(),
         title: parsed.title,
@@ -260,7 +289,7 @@ export class PriceTrackerService {
         imageUrl: parsed.imageUrl,
         sku: parsed.sku,
         productId: parsed.productId,
-        currentPrice: parsed.price,
+        currentPrice: roundPrice(parsed.price),
         currency: parsed.currency,
         targetPrice: parsedInput.targetPrice,
         competitorCheckedAt: competitorOffers.length ? checkedAt : undefined,
@@ -271,13 +300,14 @@ export class PriceTrackerService {
         nextCheckAt: addHours(checkedAt, this.jitteredHours(NEW_PRODUCT_CHECK_HOURS)),
         createdAt: checkedAt,
         updatedAt: checkedAt,
-      };
+      });
 
-      data.products.push(product);
-      data.priceHistory.push(createHistory(product, parsed.price, checkedAt, "initial"));
-
+      await repository.insertProduct(product);
+      await repository.insertPriceHistory([
+        createHistory(product, product.currentPrice, checkedAt, "initial"),
+      ]);
       if (product.targetPrice && product.currentPrice <= product.targetPrice) {
-        data.notifications.push(
+        await repository.insertNotifications([
           createNotification({
             product,
             type: "target-reached",
@@ -285,39 +315,26 @@ export class PriceTrackerService {
             targetPrice: product.targetPrice,
             createdAt: checkedAt,
           }),
-        );
+        ]);
       }
 
       return product;
     });
   }
 
-  async addProductByIdentifier(input: AddProductByIdentifierInput): Promise<Product> {
-    const parsedInput = addProductByIdentifierSchema.parse(input);
-    const url = await resolveProductUrlByIdentifier({
-      site: parsedInput.site,
-      identifier: parsedInput.identifier,
-      fetchHtml: this.fetchHtml,
-    });
-
-    return this.addProductByUrl({
-      url,
-      targetPrice: parsedInput.targetPrice,
-    });
-  }
-
   /**
-   * Refreshes one product. Concurrent calls for the same product against the same
-   * store (e.g. several open tabs) share a single in-flight fetch and save once.
+   * Checks one product now. A failure is recorded (and counts towards pausing the
+   * product's automatic checks) and then rethrown. Concurrent calls for the same product
+   * against the same repository (e.g. several open tabs) share one in-flight check.
    */
   async refreshProduct(productId: string, source: RefreshSource = "manual"): Promise<Product> {
-    const inFlight = getInFlightRefreshes(this.store);
+    const inFlight = getInFlightRefreshes(this.repository);
     const pending = inFlight.get(productId);
     if (pending) {
       return pending;
     }
 
-    const refresh = this.fetchAndSaveProduct(productId, source).finally(() => {
+    const refresh = this.checkProduct(productId, source).finally(() => {
       if (inFlight.get(productId) === refresh) {
         inFlight.delete(productId);
       }
@@ -326,14 +343,31 @@ export class PriceTrackerService {
     return refresh;
   }
 
-  private async fetchAndSaveProduct(productId: string, source: RefreshSource): Promise<Product> {
+  private async checkProduct(productId: string, source: RefreshSource): Promise<Product> {
     const startedAt = this.now().getTime();
-    const product = (await this.store.read()).products.find((entry) => entry.id === productId);
-
+    const product = await this.repository.getProduct(productId);
     if (!product) {
-      throw new Error("Product not found.");
+      throw new ProductNotFoundError();
     }
 
+    try {
+      return await this.fetchAndSaveProduct(product, source, startedAt);
+    } catch (error) {
+      if (!(error instanceof ProductNotFoundError)) {
+        await this.recordCheckFailure(productId, source, error, startedAt).catch(() => {
+          // Keep the check's own error: it is the one worth reporting.
+        });
+      }
+
+      throw error;
+    }
+  }
+
+  private async fetchAndSaveProduct(
+    product: Product,
+    source: RefreshSource,
+    startedAt: number,
+  ): Promise<Product> {
     assertSafeRetailerProductUrl(product.url);
     const html = await this.fetchHtml(product.url);
     const parsed = parseProductPage(html, product.url);
@@ -354,62 +388,107 @@ export class PriceTrackerService {
         })
       : [];
 
-    return this.store.update((data) => {
-      const mutableProduct = data.products.find((entry) => entry.id === productId);
-      if (!mutableProduct) {
-        throw new Error("Product not found.");
+    return this.repository.transaction(async (repository) => {
+      const current = await repository.getProduct(product.id, { forUpdate: true });
+      if (!current) {
+        throw new ProductNotFoundError();
       }
 
       // Another check (another process, or a batch run) saved while this one was
       // fetching. Keep that result: applying ours would either overwrite a newer
       // observation with an older one or double-count the same moment.
-      if (wasCheckedSince(mutableProduct, startedAt)) {
-        return mutableProduct;
+      if (wasCheckedSince(current, startedAt)) {
+        return current;
       }
 
-      mutableProduct.title = parsed.title;
-      mutableProduct.imageUrl = parsed.imageUrl;
-      mutableProduct.sku = parsed.sku;
-      mutableProduct.productId = parsed.productId;
-      mutableProduct.currency = parsed.currency;
+      current.title = parsed.title;
+      current.imageUrl = parsed.imageUrl;
+      current.sku = parsed.sku;
+      current.productId = parsed.productId;
       if (competitorOffers.length) {
-        mutableProduct.competitorCheckedAt = checkedAt;
-        mutableProduct.competitorOffers = competitorOffers;
+        current.competitorCheckedAt = checkedAt;
+        current.competitorOffers = competitorOffers;
       }
 
-      applyPriceCheck({
-        data,
-        product: mutableProduct,
+      const records = applyPriceCheck({
+        product: current,
         price: parsed.price,
         currency: parsed.currency,
         checkedAt,
         source,
         cadenceHours: (hours) => this.jitteredHours(hours),
       });
-
-      return mutableProduct;
+      await saveCheckedProduct(repository, current, records);
+      return current;
     });
   }
 
+  /**
+   * Records a failed check: keeps a failure entry, extends the failure streak, and backs
+   * off the next check. Once the streak reaches PAUSE_CHECKS_AFTER_FAILURES, "Check due"
+   * skips the product until a manual refresh succeeds.
+   */
+  private async recordCheckFailure(
+    productId: string,
+    source: RefreshSource,
+    error: unknown,
+    startedAt: number,
+  ): Promise<Product | undefined> {
+    const failedAt = this.now().toISOString();
+
+    return this.repository.transaction(async (repository) => {
+      const product = await repository.getProduct(productId, { forUpdate: true });
+      // Deleted meanwhile, or another check succeeded while this one ran: that newer
+      // success says more about the product than this failure.
+      if (!product || wasCheckedSince(product, startedAt)) {
+        return product;
+      }
+
+      const failure: CheckFailure = {
+        id: crypto.randomUUID(),
+        productId,
+        failedAt,
+        source,
+        kind: classifyCheckFailure(error),
+        error: getErrorMessage(error),
+      };
+      const failures = (product.consecutiveFailures ?? 0) + 1;
+      product.consecutiveFailures = failures;
+      product.lastError = failure.error;
+      product.lastFailedAt = failedAt;
+      product.lastFailureKind = failure.kind;
+      product.nextCheckAt = addHours(failedAt, getFailureBackoffHours(failures));
+      product.updatedAt = failedAt;
+
+      await repository.insertCheckFailure(failure);
+      await repository.updateProduct(product);
+      return product;
+    });
+  }
+
+  /** How many products a "Check due" run would check right now. */
+  async countDueProducts(): Promise<number> {
+    const now = this.now();
+    return (await this.repository.listProducts()).filter((product) => isProductDue(product, now))
+      .length;
+  }
+
+  /** Checks every due product. Paused products (see isProductCheckPaused) are skipped. */
   async refreshDueProducts(): Promise<RefreshDueProductsResult> {
     const now = this.now();
-    const dueProducts = (await this.store.read()).products.filter((product) =>
-      isProductDue(product, now),
-    );
+    const products = await this.repository.listProducts();
+    const dueProducts = products.filter((product) => isProductDue(product, now));
 
     const result: RefreshDueProductsResult = {
       checked: dueProducts.length,
       failed: [],
+      skipped: products.filter(isProductCheckPaused).length,
       succeeded: [],
     };
 
     // Different retailers are checked in parallel; requests to the same retailer go one
     // at a time with a pause, so a batch is faster without hammering any single site.
-    const queuesByHost = new Map<string, Product[]>();
-    for (const product of dueProducts) {
-      const host = getHostKey(product.url);
-      queuesByHost.set(host, [...(queuesByHost.get(host) ?? []), product]);
-    }
+    const queuesByHost = groupBy(dueProducts, (product) => getHostKey(product.url));
 
     await Promise.all(
       Array.from(queuesByHost.values()).map(async (queue) => {
@@ -432,23 +511,16 @@ export class PriceTrackerService {
   ): Promise<void> {
     try {
       result.succeeded.push(await this.refreshProduct(product.id, "scheduled"));
-      return;
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      let failedProduct: Product | undefined;
-      try {
-        failedProduct = await this.deferFailedRefresh(product.id, message);
-      } catch {
-        // Recording the retry failed too (e.g. the data file is locked). Report this
-        // product as failed and keep going: one product must never abort the batch.
-      }
-
+      // One product must never abort the batch, even if reading it back fails too.
+      const failedProduct = await this.repository.getProduct(product.id).catch(() => undefined);
       result.failed.push({
         productId: product.id,
         title: product.title,
         url: product.url,
-        error: message,
+        error: getErrorMessage(error),
         nextCheckAt: failedProduct?.nextCheckAt,
+        paused: failedProduct ? isProductCheckPaused(failedProduct) : false,
       });
     }
   }
@@ -456,10 +528,10 @@ export class PriceTrackerService {
   async updateTargetPrice(productId: string, targetPrice: number | undefined): Promise<Product> {
     const checkedAt = this.now().toISOString();
 
-    return this.store.update((data) => {
-      const product = data.products.find((entry) => entry.id === productId);
+    return this.repository.transaction(async (repository) => {
+      const product = await repository.getProduct(productId, { forUpdate: true });
       if (!product) {
-        throw new Error("Product not found.");
+        throw new ProductNotFoundError();
       }
 
       if (targetPrice) {
@@ -469,14 +541,18 @@ export class PriceTrackerService {
       }
 
       product.checkCadence = product.targetPrice ? "watched" : "new";
-      product.nextCheckAt = addHours(
-        checkedAt,
-        this.jitteredHours(getCadenceHours(product.checkCadence)),
-      );
+      // A paused product stays paused: only a successful check resumes it.
+      if (!isProductCheckPaused(product)) {
+        product.nextCheckAt = addHours(
+          checkedAt,
+          this.jitteredHours(getCadenceHours(product.checkCadence)),
+        );
+      }
       product.updatedAt = checkedAt;
+      await repository.updateProduct(product);
 
       if (product.targetPrice && product.currentPrice <= product.targetPrice) {
-        data.notifications.push(
+        await repository.insertNotifications([
           createNotification({
             product,
             type: "target-reached",
@@ -484,7 +560,7 @@ export class PriceTrackerService {
             targetPrice: product.targetPrice,
             createdAt: checkedAt,
           }),
-        );
+        ]);
       }
 
       return product;
@@ -494,84 +570,28 @@ export class PriceTrackerService {
   async markNotificationRead(notificationId: string): Promise<NotificationEvent> {
     const readAt = this.now().toISOString();
 
-    return this.store.update((data) => {
-      const notification = data.notifications.find((entry) => entry.id === notificationId);
+    return this.repository.transaction(async (repository) => {
+      await repository.markNotificationsRead({ notificationId }, readAt);
+      const notification = await repository.getNotification(notificationId);
       if (!notification) {
         throw new Error("Notification not found.");
       }
 
-      notification.readAt ??= readAt;
       return notification;
     });
   }
 
   /**
-   * Marks one product's unread notifications as read. Returns how many changed.
-   * With `createdBefore`, only notifications that already existed at that moment (when
-   * the product page was opened) count as seen, not ones created while it was open.
+   * Marks unread notifications as read and returns how many changed. With
+   * `createdBefore`, only ones that existed at that moment (when the user opened the
+   * list) count as seen, not ones that arrived while it was open.
    */
-  async markProductNotificationsRead(productId: string, createdBefore?: string): Promise<number> {
-    return this.markUnreadNotificationsRead(
-      (entry) =>
-        entry.productId === productId && (!createdBefore || entry.createdAt <= createdBefore),
-    );
-  }
-
-  /** Marks every unread notification as read. Returns how many changed. */
-  async markAllNotificationsRead(): Promise<number> {
-    return this.markUnreadNotificationsRead(() => true);
-  }
-
-  private async markUnreadNotificationsRead(
-    matches: (notification: NotificationEvent) => boolean,
-  ): Promise<number> {
-    const hasUnread = (await this.store.read()).notifications.some(
-      (entry) => !entry.readAt && matches(entry),
-    );
-    if (!hasUnread) {
-      // Skip the locked file rewrite: this runs on every product page view.
-      return 0;
-    }
-
-    const readAt = this.now().toISOString();
-    return this.store.update((data) => {
-      let marked = 0;
-      for (const notification of data.notifications) {
-        if (!notification.readAt && matches(notification)) {
-          notification.readAt = readAt;
-          marked += 1;
-        }
-      }
-
-      return marked;
-    });
+  async markAllNotificationsRead(createdBefore?: string): Promise<number> {
+    return this.repository.markNotificationsRead({ createdBefore }, this.now().toISOString());
   }
 
   async deleteProduct(productId: string): Promise<void> {
-    await this.store.update((data) => {
-      data.products = data.products.filter((product) => product.id !== productId);
-      data.priceHistory = data.priceHistory.filter((entry) => entry.productId !== productId);
-      data.notifications = data.notifications.filter((entry) => entry.productId !== productId);
-    });
-  }
-
-  private async deferFailedRefresh(productId: string, error: string): Promise<Product | undefined> {
-    const checkedAt = this.now().toISOString();
-
-    return this.store.update((data) => {
-      const product = data.products.find((entry) => entry.id === productId);
-      if (!product) {
-        return undefined;
-      }
-
-      const failures = (product.consecutiveFailures ?? 0) + 1;
-      product.consecutiveFailures = failures;
-      product.lastError = error;
-      product.lastFailedAt = checkedAt;
-      product.nextCheckAt = addHours(checkedAt, getFailureBackoffHours(failures));
-      product.updatedAt = checkedAt;
-      return product;
-    });
+    await this.repository.deleteProduct(productId);
   }
 
   private async lookupCompetitors({
@@ -612,15 +632,30 @@ export class PriceTrackerService {
   }
 }
 
-// Keyed by store so independent stores (e.g. in tests) never share in-flight work,
-// while the app's singleton store does even though services are created per call.
-const inFlightRefreshesByStore = new WeakMap<TrackerStore, Map<string, Promise<Product>>>();
+async function saveCheckedProduct(
+  repository: TrackerRepository,
+  product: Product,
+  records: ReturnType<typeof applyPriceCheck>,
+): Promise<void> {
+  await repository.updateProduct(product);
+  await repository.insertPriceHistory([records.history]);
+  if (records.notifications.length) {
+    await repository.insertNotifications(records.notifications);
+  }
+}
 
-function getInFlightRefreshes(store: TrackerStore): Map<string, Promise<Product>> {
-  let inFlight = inFlightRefreshesByStore.get(store);
+// Keyed by repository so independent repositories (e.g. in tests) never share in-flight
+// work, while the app's singleton repository does even though services are created per call.
+const inFlightRefreshesByRepository = new WeakMap<
+  TrackerRepository,
+  Map<string, Promise<Product>>
+>();
+
+function getInFlightRefreshes(repository: TrackerRepository): Map<string, Promise<Product>> {
+  let inFlight = inFlightRefreshesByRepository.get(repository);
   if (!inFlight) {
     inFlight = new Map();
-    inFlightRefreshesByStore.set(store, inFlight);
+    inFlightRefreshesByRepository.set(repository, inFlight);
   }
 
   return inFlight;
@@ -652,50 +687,18 @@ async function withTimeout<T>(
   }
 }
 
-function getIdentityKey(product: Pick<Product, "productId" | "site" | "sku">): string | undefined {
-  const lookupValue = getProductLookupValue(product);
-  if (!lookupValue) {
-    return undefined;
-  }
-
-  const normalizedIdentifier = cleanIdentifier(lookupValue)
-    .replace(/[^a-z0-9]/gi, "")
-    .toLowerCase();
-
-  return normalizedIdentifier ? `${product.site}:${normalizedIdentifier}` : undefined;
-}
-
-/**
- * A refresh must observe the product we're tracking. When a retailer removes a product
- * its URL can start serving a different page (a replacement product, a category, a
- * search page); recording that page's price would silently corrupt the history.
- *
- * Identifiers are checked when both sides have one, and the title must stay similar.
- * The title check matters even when identifiers match, because some identifiers are
- * derived from the URL itself (e.g. Chemist Warehouse) and so survive a redirect.
- */
+/** A refresh must observe the product we're tracking; see isSameTrackedProduct. */
 function assertSameProduct(
   product: Pick<Product, "productId" | "site" | "sku" | "title">,
   parsed: Pick<Product, "productId" | "site" | "sku" | "title">,
 ): void {
   if (!isSameTrackedProduct(product, parsed)) {
-    throw new Error(
+    throw new ProductUnavailableError(
       `This page no longer shows "${product.title}" (found "${parsed.title}"). ` +
         "The product may have been removed or replaced; the stored price was left unchanged. " +
         'If the retailer just renamed it, add the URL again with "Replace" ticked.',
     );
   }
-}
-
-function isSameTrackedProduct(
-  product: Pick<Product, "productId" | "site" | "sku" | "title">,
-  parsed: Pick<Product, "productId" | "site" | "sku" | "title">,
-): boolean {
-  const trackedKey = getIdentityKey(product);
-  const parsedKey = getIdentityKey(parsed);
-  const identifierChanged = Boolean(trackedKey && parsedKey && trackedKey !== parsedKey);
-
-  return !identifierChanged && hasSimilarProductTitle(product.title, parsed.title);
 }
 
 /**
@@ -734,13 +737,6 @@ function shouldLookupCompetitors(
   );
 }
 
-function getFailureBackoffHours(consecutiveFailures: number): number {
-  return Math.min(
-    FAILED_REFRESH_BACKOFF_HOURS * 2 ** Math.max(0, consecutiveFailures - 1),
-    MAX_FAILED_REFRESH_BACKOFF_HOURS,
-  );
-}
-
 function getHostKey(url: string): string {
   try {
     return new URL(url).hostname.replace(/^www\./, "");
@@ -753,189 +749,18 @@ async function sleep(ms: number): Promise<void> {
   await new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function hasSimilarProductTitle(existingTitle: string, parsedTitle: string): boolean {
-  const existingTokens = getTitleTokens(existingTitle);
-  const parsedTokens = getTitleTokens(parsedTitle);
-
-  if (!existingTokens.size || !parsedTokens.size) {
-    return false;
+function groupBy<T, K>(items: readonly T[], keyOf: (item: T) => K): Map<K, T[]> {
+  const groups = new Map<K, T[]>();
+  for (const item of items) {
+    const key = keyOf(item);
+    groups.set(key, [...(groups.get(key) ?? []), item]);
   }
 
-  const existingNormalized = Array.from(existingTokens).join(" ");
-  const parsedNormalized = Array.from(parsedTokens).join(" ");
-  if (
-    existingNormalized === parsedNormalized ||
-    existingNormalized.includes(parsedNormalized) ||
-    parsedNormalized.includes(existingNormalized)
-  ) {
-    return true;
-  }
-
-  const sharedTokens = Array.from(existingTokens).filter((token) => parsedTokens.has(token));
-  const overlap = sharedTokens.length / Math.min(existingTokens.size, parsedTokens.size);
-
-  return overlap >= 0.6;
+  return groups;
 }
 
-function getTitleTokens(title: string): Set<string> {
-  return new Set(
-    title
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, " ")
-      .split(" ")
-      // Short words ("of", "xr") are noise, but short tokens with digits are what tell
-      // models apart: "iPhone 15" vs "iPhone 16", "M4" vs "M5".
-      .filter((token) => token.length >= 3 || /\d/.test(token)),
-  );
-}
-
-function applyPriceCheck({
-  data,
-  product,
-  price,
-  currency,
-  checkedAt,
-  source,
-  cadenceHours,
-}: {
-  data: {
-    priceHistory: PriceHistory[];
-    notifications: NotificationEvent[];
-  };
-  product: Product;
-  price: number;
-  currency: string;
-  checkedAt: string;
-  source: RefreshSource;
-  /** Turns cadence hours into the actual delay (the service adds jitter). */
-  cadenceHours?: (hours: number) => number;
-}): void {
-  const previousPrice = product.currentPrice;
-  const roundedPrice = roundPrice(price);
-  const changed = previousPrice !== roundedPrice;
-
-  data.priceHistory.push(createHistory(product, roundedPrice, checkedAt, source));
-
-  product.currentPrice = roundedPrice;
-  product.currency = currency;
-  product.lastCheckedAt = checkedAt;
-  product.updatedAt = checkedAt;
-  product.consecutiveStableChecks = changed ? 0 : product.consecutiveStableChecks + 1;
-  // A successful check ends any failure streak (and the "unavailable" state).
-  delete product.consecutiveFailures;
-  delete product.lastError;
-  delete product.lastFailedAt;
-
-  if (changed) {
-    product.lastChangeAt = checkedAt;
-  }
-
-  if (roundedPrice < previousPrice) {
-    data.notifications.push(
-      createNotification({
-        product,
-        type: "price-drop",
-        price: roundedPrice,
-        previousPrice,
-        createdAt: checkedAt,
-      }),
-    );
-  }
-
-  if (
-    product.targetPrice &&
-    roundedPrice <= product.targetPrice &&
-    previousPrice > product.targetPrice
-  ) {
-    data.notifications.push(
-      createNotification({
-        product,
-        type: "target-reached",
-        price: roundedPrice,
-        previousPrice,
-        targetPrice: product.targetPrice,
-        createdAt: checkedAt,
-      }),
-    );
-  }
-
-  product.checkCadence = getNextCadence(product, changed);
-  const hours = getCadenceHours(product.checkCadence);
-  product.nextCheckAt = addHours(checkedAt, cadenceHours ? cadenceHours(hours) : hours);
-}
-
-function getNextCadence(product: Product, changed: boolean): CheckCadence {
-  if (product.targetPrice) {
-    return "watched";
-  }
-
-  if (changed) {
-    return "new";
-  }
-
-  return product.consecutiveStableChecks >= STABLE_AFTER_CHECKS ? "stable" : "new";
-}
-
-function getCadenceHours(cadence: CheckCadence): number {
-  if (cadence === "stable") {
-    return STABLE_PRODUCT_CHECK_HOURS;
-  }
-
-  if (cadence === "watched") {
-    return WATCHED_PRODUCT_CHECK_HOURS;
-  }
-
-  return NEW_PRODUCT_CHECK_HOURS;
-}
-
-function createHistory(
-  product: Product,
-  price: number,
-  checkedAt: string,
-  source: PriceHistory["source"],
-): PriceHistory {
-  return {
-    id: crypto.randomUUID(),
-    productId: product.id,
-    price: roundPrice(price),
-    currency: product.currency,
-    checkedAt,
-    source,
-  };
-}
-
-function createNotification({
-  product,
-  type,
-  price,
-  previousPrice,
-  targetPrice,
-  createdAt,
-}: {
-  product: Product;
-  type: NotificationEvent["type"];
-  price: number;
-  previousPrice?: number;
-  targetPrice?: number;
-  createdAt: string;
-}): NotificationEvent {
-  const message =
-    type === "price-drop"
-      ? `${product.title} dropped from ${formatCurrency(previousPrice ?? price, product.currency)} to ${formatCurrency(price, product.currency)}.`
-      : `${product.title} reached your target of ${formatCurrency(targetPrice ?? price, product.currency)}.`;
-
-  return {
-    id: crypto.randomUUID(),
-    productId: product.id,
-    type,
-    price,
-    previousPrice,
-    targetPrice,
-    message,
-    createdAt,
-  };
-}
-
-function addHours(isoDate: string, hours: number): string {
-  return new Date(new Date(isoDate).getTime() + hours * 60 * 60 * 1000).toISOString();
+function withoutUndefined<T extends object>(value: T): T {
+  return Object.fromEntries(
+    Object.entries(value).filter(([, entry]) => entry !== undefined),
+  ) as T;
 }

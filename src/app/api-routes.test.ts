@@ -3,7 +3,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Product } from "@/lib/domain";
 
 const service = {
-  addProductByIdentifier: vi.fn(),
   addProductByUrl: vi.fn(),
   listDashboardProducts: vi.fn(),
   refreshDueProducts: vi.fn(),
@@ -72,26 +71,20 @@ describe("API routes", () => {
     });
   });
 
-  it("POST /api/products adds by retailer identifier", async () => {
+  it.each([
+    ["a retailer identifier", { site: "jb-hi-fi", identifier: "810882" }],
+    ["an empty URL", { url: "  " }],
+    ["a non-string URL", { url: 42 }],
+  ])("POST /api/products rejects %s: only URLs can be tracked", async (_label, body) => {
     const { POST } = await import("@/app/api/products/route");
-    service.addProductByIdentifier.mockResolvedValueOnce(createProduct("product-2"));
 
     const response = await POST(
-      new Request("http://localhost/api/products", {
-        body: JSON.stringify({
-          site: "jb-hi-fi",
-          identifier: "810882",
-        }),
-        method: "POST",
-      }),
+      new Request("http://localhost/api/products", { body: JSON.stringify(body), method: "POST" }),
     );
 
-    expect(response.status).toBe(201);
-    expect(service.addProductByIdentifier).toHaveBeenCalledWith({
-      site: "jb-hi-fi",
-      identifier: "810882",
-      targetPrice: undefined,
-    });
+    expect(response.status).toBe(400);
+    await expect(response.json()).resolves.toEqual({ error: "Provide the product URL to track." });
+    expect(service.addProductByUrl).not.toHaveBeenCalled();
   });
 
   it("POST /api/products forwards an explicit replacement and target price", async () => {
@@ -154,7 +147,7 @@ describe("API routes", () => {
     expect(service.refreshProduct).toHaveBeenCalledWith("product-1", "manual");
   });
 
-  it("POST /api/check-prices returns checked, succeeded, and failed counts", async () => {
+  it("POST /api/check-prices returns checked, succeeded, failed, and skipped counts", async () => {
     const { POST } = await import("@/app/api/check-prices/route");
     const product = createProduct("product-1");
     service.refreshDueProducts.mockResolvedValueOnce({
@@ -162,11 +155,13 @@ describe("API routes", () => {
       failed: [
         {
           error: "Fetch failed",
+          paused: true,
           productId: "product-2",
           title: "Broken product",
           url: "https://www.jbhifi.com.au/products/broken",
         },
       ],
+      skipped: 1,
       succeeded: [product],
     });
 
@@ -180,11 +175,13 @@ describe("API routes", () => {
       failed: [
         {
           error: "Fetch failed",
+          paused: true,
           productId: "product-2",
           title: "Broken product",
           url: "https://www.jbhifi.com.au/products/broken",
         },
       ],
+      skipped: 1,
       succeeded: [product],
     });
   });

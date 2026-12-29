@@ -4,7 +4,7 @@ import Link from "next/link";
 import { ProductListActions } from "@/components/product-actions";
 import { formatProductDisplayTime } from "@/components/product-card";
 import { RetailerLogo } from "@/components/retailer-logo";
-import { UnavailableBadge } from "@/components/unavailable-badge";
+import { CheckStatusBadge } from "@/components/check-status";
 import type { DashboardProduct } from "@/lib/domain";
 import { formatCurrency } from "@/lib/money";
 import { getProductLookupValue } from "@/lib/product-identifiers";
@@ -12,11 +12,9 @@ import { getProductLookupValue } from "@/lib/product-identifiers";
 export function ProductTable({
   identifierLabel = "Identifier",
   products,
-  returnHref,
 }: {
   identifierLabel?: string;
   products: DashboardProduct[];
-  returnHref?: string;
 }): React.JSX.Element {
   return (
     <div className="hidden overflow-visible rounded-card border border-line bg-surface shadow-tight backdrop-blur xl:block">
@@ -34,7 +32,7 @@ export function ProductTable({
         </thead>
         <tbody>
           {products.map((product) => (
-            <ProductRow key={product.id} product={product} returnHref={returnHref} />
+            <ProductRow key={product.id} product={product} />
           ))}
         </tbody>
       </table>
@@ -44,15 +42,11 @@ export function ProductTable({
 
 function ProductRow({
   product,
-  returnHref,
 }: {
   product: DashboardProduct;
-  returnHref?: string;
 }): React.JSX.Element {
   const lookupValue = getProductLookupValue(product);
-  const productHref = returnHref
-    ? `/products/${product.id}?${new URLSearchParams({ from: returnHref }).toString()}`
-    : `/products/${product.id}`;
+  const productHref = `/products/${product.id}`;
 
   return (
     <tr className="border-b border-line transition last:border-b-0 hover:bg-surface-muted">
@@ -72,7 +66,7 @@ function ProductRow({
           </span>
           <span className="grid min-w-0 gap-1">
             <strong className="block truncate text-sm font-black">{product.title}</strong>
-            <UnavailableBadge product={product} />
+            <CheckStatusBadge product={product} />
           </span>
         </Link>
       </td>

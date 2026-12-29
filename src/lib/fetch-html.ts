@@ -1,5 +1,7 @@
 import { isIP } from "node:net";
 
+import { HttpStatusError, ProductUnavailableError } from "@/lib/errors";
+
 const TEXT_CONTENT_TYPES = ["text/html", "application/json", "text/plain"];
 
 const REQUEST_HEADERS = {
@@ -54,7 +56,7 @@ export async function fetchProductHtml(
 
       if (!isRedirectResponse(response)) {
         if (!response.ok) {
-          throw new Error(`Fetch failed with ${response.status} ${response.statusText}.`);
+          throw new HttpStatusError(response.status, response.statusText);
         }
 
         const contentType = response.headers.get("content-type") ?? "";
@@ -83,7 +85,7 @@ export async function fetchProductHtml(
       // Retailers (e.g. JB Hi-Fi) answer removed product URLs with a redirect to the
       // homepage. Parsing that page as "the product" can only produce a wrong result.
       if (nextUrl.pathname === "/" && initialUrl.pathname !== "/") {
-        throw new Error(
+        throw new ProductUnavailableError(
           `${initialUrl.hostname} redirected this page to its homepage; the product may have been removed.`,
         );
       }

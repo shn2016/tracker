@@ -7,7 +7,7 @@ import type { SiteId } from "@/lib/domain";
 import { parseMoney } from "@/lib/money";
 import { getSafeInternalPath } from "@/lib/return-path";
 import { getTrackerService } from "@/lib/runtime";
-import { parseSiteId } from "@/lib/sites/metadata";
+import type { RefreshDueProductsResult } from "@/lib/tracker-service";
 
 export type ActionState = {
   ok?: boolean;
@@ -25,39 +25,6 @@ export async function addProductAction(
     const targetPrice = parseOptionalPrice(formData.get("targetPrice"));
     const replaceExisting = formData.get("replaceExisting") === "on";
     const product = await getTrackerService().addProductByUrl({ url, targetPrice, replaceExisting });
-
-    revalidateDashboards();
-    return {
-      ok: true,
-      message: `${product.title} is now being tracked.`,
-      productId: product.id,
-      site: product.site,
-    };
-  } catch (error) {
-    return {
-      ok: false,
-      message: getErrorMessage(error, "Something went wrong while adding the product."),
-    };
-  }
-}
-
-export async function addProductByIdentifierAction(
-  _previousState: ActionState,
-  formData: FormData,
-): Promise<ActionState> {
-  try {
-    const site = parseSiteId(String(formData.get("site") ?? ""));
-    if (!site) {
-      throw new Error("Choose a supported retailer.");
-    }
-
-    const identifier = String(formData.get("identifier") ?? "");
-    const targetPrice = parseOptionalPrice(formData.get("targetPrice"));
-    const product = await getTrackerService().addProductByIdentifier({
-      site,
-      identifier,
-      targetPrice,
-    });
 
     revalidateDashboards();
     return {
@@ -136,25 +103,9 @@ export async function checkDueProductsAction(
       revalidatePath(`/products/${product.productId}`);
     }
 
-    const succeeded = result.succeeded.length;
-    const failed = result.failed.length;
-    const checkedLabel = pluralize(result.checked, "due product");
-    const succeededLabel = `${succeeded} refreshed`;
-    const failedLabel = `${failed} failed`;
-
-    if (result.checked === 0) {
-      return {
-        ok: true,
-        message: "No due products to check.",
-      };
-    }
-
     return {
-      ok: failed === 0,
-      message:
-        failed === 0
-          ? `Checked ${checkedLabel}. ${succeededLabel}.`
-          : `Checked ${checkedLabel}. ${succeededLabel}, ${failedLabel}.`,
+      ok: result.failed.length === 0,
+      message: describeDueCheck(result),
     };
   } catch (error) {
     return {
@@ -259,9 +210,14 @@ function getErrorMessage(error: unknown, fallback: string): string {
   return fallback;
 }
 
-export async function markAllNotificationsReadStateAction(): Promise<ActionState> {
+export async function markAllNotificationsReadStateAction(
+  _previousState: ActionState,
+  formData: FormData,
+): Promise<ActionState> {
   try {
-    const marked = await getTrackerService().markAllNotificationsRead();
+    // Only what the user was looking at: anything that arrived since stays unread.
+    const createdBefore = parseOptionalTimestamp(formData.get("createdBefore"));
+    const marked = await getTrackerService().markAllNotificationsRead(createdBefore);
 
     revalidateDashboards();
     return {
@@ -278,22 +234,34 @@ export async function markAllNotificationsReadStateAction(): Promise<ActionState
   }
 }
 
-/**
- * Called when a product page is opened, so its notifications count as seen.
- * Best-effort: a failure here must never break the product page.
- */
-export async function markProductNotificationsReadAction(
-  productId: string,
-  openedAt?: string,
-): Promise<void> {
-  try {
-    const marked = await getTrackerService().markProductNotificationsRead(productId, openedAt);
-    if (marked) {
-      revalidateDashboards();
-    }
-  } catch {
-    // Leave them unread; the user can still mark them from the dashboard.
+function describeDueCheck(result: RefreshDueProductsResult): string {
+  const paused = result.skipped
+    ? ` ${pluralize(result.skipped, "paused product")} skipped.`
+    : "";
+
+  if (result.checked === 0) {
+    return `No due products to check.${paused}`;
   }
+
+  const failed = result.failed.length;
+  const newlyPaused = result.failed.filter((failure) => failure.paused).length;
+  const outcome = failed === 0
+    ? `${result.succeeded.length} refreshed.`
+    : `${result.succeeded.length} refreshed, ${failed} failed.`;
+  const pausedNow = newlyPaused
+    ? ` ${pluralize(newlyPaused, "product")} paused after repeated failures.`
+    : "";
+
+  return `Checked ${pluralize(result.checked, "due product")}. ${outcome}${pausedNow}${paused}`;
+}
+
+function parseOptionalTimestamp(value: FormDataEntryValue | null): string | undefined {
+  if (typeof value !== "string" || !value) {
+    return undefined;
+  }
+
+  const time = new Date(value);
+  return Number.isNaN(time.getTime()) ? undefined : time.toISOString();
 }
 
 function revalidateDashboards(): void {
