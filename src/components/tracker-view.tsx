@@ -2,27 +2,39 @@ import Link from "next/link";
 
 import { AddProductForm } from "@/components/add-product-form";
 import { ProductCard } from "@/components/product-card";
+import { ProductFilterBar } from "@/components/product-filter-bar";
 import { ProductSearch } from "@/components/product-search";
 import { ProductTable } from "@/components/product-table";
 import type { DashboardProduct, SiteId } from "@/lib/domain";
 import { DEFAULT_PRODUCT_SORT, type ProductSort } from "@/lib/product-sort";
+import type { ProductTag } from "@/lib/product-tags";
 import { getSiteMetadata } from "@/lib/sites/metadata";
 
 export function TrackerView({
   products,
   selectedSite,
+  selectedSites = selectedSite ? [selectedSite] : [],
   query,
   sort,
+  tag,
 }: {
   products: DashboardProduct[];
+  /** A single retailer; shorthand for `selectedSites={[site]}`. */
   selectedSite?: SiteId;
+  selectedSites?: readonly SiteId[];
   query?: string;
   sort: ProductSort;
+  tag?: ProductTag;
 }): React.JSX.Element {
-  const selectedMetadata = selectedSite ? getSiteMetadata(selectedSite) : undefined;
-  const title = selectedMetadata?.label ?? "All products";
-  const identifierLabel = selectedMetadata?.identifierLabel ?? "Identifier";
-  const hasFilters = Boolean(query || selectedSite || sort !== DEFAULT_PRODUCT_SORT);
+  const selectedMetadata = selectedSites.map(getSiteMetadata);
+  const singleSite = selectedSites.length === 1 ? selectedSites[0] : undefined;
+  const title = selectedMetadata.length
+    ? selectedMetadata.map((site) => site.label).join(", ")
+    : "All products";
+  const identifierLabel =
+    (singleSite && getSiteMetadata(singleSite).identifierLabel) || "Identifier";
+  const isFiltered = Boolean(query || selectedSites.length || tag);
+  const hasFilters = isFiltered || sort !== DEFAULT_PRODUCT_SORT;
 
   return (
     <main className="mx-auto w-full max-w-[var(--size-shell)] px-4 py-4 sm:px-6 md:py-7 lg:px-8">
@@ -54,11 +66,11 @@ export function TrackerView({
             <span className="hidden text-xs font-black text-muted group-open:inline">Close</span>
           </summary>
           <div className="hidden pt-4 group-open:block">
-            <AddProductForm key={selectedSite ?? "all"} selectedSite={selectedSite} />
+            <AddProductForm key={singleSite ?? "all"} selectedSite={singleSite} />
           </div>
         </details>
         <div className="hidden md:block">
-          <AddProductForm key={selectedSite ?? "all"} selectedSite={selectedSite} />
+          <AddProductForm key={singleSite ?? "all"} selectedSite={singleSite} />
         </div>
       </section>
 
@@ -67,13 +79,16 @@ export function TrackerView({
         aria-label="Search tracked products"
       >
         <ProductSearch
-          key={`${selectedSite ?? "all"}:${query ?? ""}:${sort}`}
+          key={`${selectedSites.join(",") || "all"}:${query ?? ""}:${tag ?? ""}:${sort}`}
           query={query}
           showReset={products.length > 0}
-          selectedSite={selectedSite}
+          selectedSites={selectedSites}
           sort={sort}
+          tag={tag}
         />
       </section>
+
+      <ProductFilterBar query={query} selectedSites={selectedSites} sort={sort} tag={tag} />
 
       <section className="relative pt-5" aria-label="Tracked products">
         {products.length ? (
@@ -88,10 +103,10 @@ export function TrackerView({
         ) : (
           <div className="rounded-card border border-dashed border-line bg-surface p-8 text-center shadow-tight md:p-10">
             <h2 className="m-0 mb-2 text-xl font-black text-ink">
-              {query ? "No matching products" : "No products yet"}
+              {isFiltered ? "No matching products" : "No products yet"}
             </h2>
             <p className="m-0 text-sm font-semibold text-muted">
-              {query
+              {isFiltered
                 ? "Adjust the filters or jump straight back to the full tracked list."
                 : "Paste a product URL above to start your watchlist."}
             </p>

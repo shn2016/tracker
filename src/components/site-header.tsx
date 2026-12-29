@@ -25,7 +25,7 @@ export async function loadSiteHeaderData(service: PriceTrackerService): Promise<
 /** Shared across pages: home link, the due-check action, and notifications. */
 export function SiteHeader({ dueCount, loadedAt, notifications }: SiteHeaderData): React.JSX.Element {
   return (
-    <header className="sticky top-0 z-[70] border-b border-line bg-surface backdrop-blur">
+    <header className="relative z-[70] border-b border-line bg-surface backdrop-blur">
       <div className="mx-auto flex w-full max-w-[var(--size-shell)] items-center justify-between gap-3 px-4 py-2.5 sm:px-6 lg:px-8">
         <Link
           className="inline-flex min-h-10 shrink-0 items-center gap-2 rounded-control text-base font-black whitespace-nowrap text-ink no-underline focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-accent/15"

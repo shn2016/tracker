@@ -19,6 +19,7 @@ describe("SiteHeader", () => {
     );
 
     expect(html).toMatch(/^<header/);
+    expect(html).not.toMatch(/^<header[^>]*\bsticky\b/);
     expect(html).toMatch(/href="\/"[^>]*>.*Price Tracker<\/span><\/a>/);
     expect(html).toContain("Check due");
     expect(html).toContain("2 due");

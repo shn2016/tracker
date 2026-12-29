@@ -14,6 +14,17 @@ describe("buildProductSearchHref", () => {
     ).toBe("/?site=bunnings&q=drill&sort=price-asc");
   });
 
+  it("joins several retailers with commas in navigation order and adds the tag", () => {
+    expect(
+      buildProductSearchHref({
+        basePath: "/",
+        sites: ["jb-hi-fi", "bunnings"],
+        tag: "new-lows",
+        sort: "price-desc",
+      }),
+    ).toBe("/?site=bunnings,jb-hi-fi&tag=new-lows&sort=price-desc");
+  });
+
   it("omits empty values and default sort", () => {
     expect(
       buildProductSearchHref({

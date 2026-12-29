@@ -57,3 +57,23 @@ export function parseSiteId(value: string | null | undefined): SiteId | undefine
 
   return SITE_NAV_ITEMS.find((site) => site.id === value || site.slug === value)?.id;
 }
+
+/**
+ * Reads a `site` filter that may name several retailers, separated by commas
+ * (`?site=bunnings,jb-hi-fi`) or repeated (`?site=bunnings&site=jb-hi-fi`). Unknown
+ * values are ignored; the result is deduplicated and kept in navigation order.
+ */
+export function parseSiteIds(value: string | readonly string[] | null | undefined): SiteId[] {
+  if (!value) {
+    return [];
+  }
+
+  const requested = new Set(
+    (typeof value === "string" ? [value] : value)
+      .flatMap((entry) => entry.split(","))
+      .map((entry) => parseSiteId(entry.trim()))
+      .filter((site): site is SiteId => Boolean(site)),
+  );
+
+  return SITE_NAV_ITEMS.map((site) => site.id).filter((site) => requested.has(site));
+}

@@ -29,6 +29,7 @@ import { type FetchHtml, fetchProductHtml } from "@/lib/fetch-html";
 import { roundPrice } from "@/lib/money";
 import { applyPriceCheck, createHistory, createNotification } from "@/lib/price-check";
 import { productMatchesQuery } from "@/lib/product-identifiers";
+import { productMatchesTag, type ProductTag } from "@/lib/product-tags";
 import {
   getIdentityKey,
   hasSimilarProductTitle,
@@ -77,8 +78,11 @@ export type RefreshDueProductsResult = {
 
 export type ProductListFilter = {
   site?: SiteId;
+  /** Any of these retailers; empty or missing means every retailer. */
+  sites?: readonly SiteId[];
   query?: string;
   sort?: ProductSort;
+  tag?: ProductTag;
 };
 
 export type NotificationListItem = NotificationEvent & {
@@ -139,13 +143,20 @@ export class PriceTrackerService {
   }
 
   async listDashboardProducts(filter: ProductListFilter = {}): Promise<DashboardProduct[]> {
-    const products = (await this.repository.listProducts({ site: filter.site })).filter(
-      (product) => productMatchesQuery(product, filter.query),
+    const sites = new Set<SiteId>(filter.sites ?? []);
+    if (filter.site) {
+      sites.add(filter.site);
+    }
+
+    const repositorySite = sites.size === 1 ? [...sites][0] : undefined;
+    const products = (await this.repository.listProducts({ site: repositorySite })).filter(
+      (product) =>
+        (!sites.size || sites.has(product.site)) && productMatchesQuery(product, filter.query),
     );
 
-    return (await this.toDashboardProducts(products)).sort(
-      compareDashboardProducts(filter.sort ?? DEFAULT_PRODUCT_SORT),
-    );
+    return (await this.toDashboardProducts(products))
+      .filter((product) => productMatchesTag(product, filter.tag))
+      .sort(compareDashboardProducts(filter.sort ?? DEFAULT_PRODUCT_SORT));
   }
 
   async getProductDetail(productId: string): Promise<ProductDetailData | undefined> {

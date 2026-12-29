@@ -177,6 +177,65 @@ describe("PriceTrackerService", () => {
     ).resolves.toHaveLength(0);
   });
 
+  it("filters dashboard products by several retailers combined with a tag", async () => {
+    const seedProduct = (id: string, site: "bunnings" | "jb-hi-fi" | "chemist-warehouse", currentPrice: number) => ({
+      id,
+      title: `Product ${id}`,
+      url: `https://example.com/${id}`,
+      site,
+      currentPrice,
+      currency: "AUD",
+      checkCadence: "new" as const,
+      consecutiveStableChecks: 0,
+      createdAt: "2026-04-01T00:00:00.000Z",
+      lastCheckedAt: "2026-04-02T00:00:00.000Z",
+      nextCheckAt: "2026-04-03T00:00:00.000Z",
+      updatedAt: "2026-04-02T00:00:00.000Z",
+    });
+    const seedHistory = (productId: string, prices: [number, number]) =>
+      prices.map((price, index) => ({
+        id: `${productId}-${index}`,
+        productId,
+        price,
+        currency: "AUD",
+        checkedAt: `2026-04-0${index + 1}T00:00:00.000Z`,
+        source: index ? ("scheduled" as const) : ("initial" as const),
+      }));
+    const store = new MemoryTrackerRepository({
+      products: [
+        seedProduct("bunnings-drop", "bunnings", 90),
+        seedProduct("jb-drop", "jb-hi-fi", 40),
+        seedProduct("jb-rise", "jb-hi-fi", 60),
+        seedProduct("cw-drop", "chemist-warehouse", 10),
+      ],
+      priceHistory: [
+        ...seedHistory("bunnings-drop", [100, 90]),
+        ...seedHistory("jb-drop", [50, 40]),
+        ...seedHistory("jb-rise", [50, 60]),
+        ...seedHistory("cw-drop", [20, 10]),
+      ],
+    });
+    const service = new PriceTrackerService(store, async () => bunningsHtml(299));
+    const ids = async (filter: Parameters<typeof service.listDashboardProducts>[0]) =>
+      (await service.listDashboardProducts({ ...filter, sort: "price-asc" })).map(({ id }) => id);
+
+    await expect(ids({ sites: ["bunnings", "jb-hi-fi"] })).resolves.toEqual([
+      "jb-drop",
+      "jb-rise",
+      "bunnings-drop",
+    ]);
+    await expect(ids({ sites: ["bunnings", "jb-hi-fi"], tag: "price-dropped" })).resolves.toEqual([
+      "jb-drop",
+      "bunnings-drop",
+    ]);
+    await expect(ids({ tag: "price-dropped" })).resolves.toEqual([
+      "cw-drop",
+      "jb-drop",
+      "bunnings-drop",
+    ]);
+    await expect(ids({ sites: [] })).resolves.toHaveLength(4);
+  });
+
   it("sorts dashboard products by price", async () => {
     const store = new MemoryTrackerRepository();
     const service = new PriceTrackerService(store, async (url) => {
